@@ -1,8 +1,7 @@
 name: onehealth
 services:
   onehealth:
-    image: onehealth:v0.1.0
-    pull_policy: never
+    image: "${ONEHEALTH_IMAGE:-ghcr.io/mjason/onehealth:latest}"
     restart: unless-stopped
     environment:
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"

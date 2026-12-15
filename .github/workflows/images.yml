@@ -59,6 +59,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The archive ships with its own pinned offline Compose file.
+          sed -i "s|^    image: .*|    image: onehealth:$GITHUB_REF_NAME\n    pull_policy: never|" compose.yaml
+          docker compose config -q
           cp .env.example env.example
           sha256sum onehealth-linux-{amd64,arm64}.tar.gz compose.yaml env.example > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "OneHealth $GITHUB_REF_NAME" --notes-file RELEASE.md onehealth-linux-*.tar.gz compose.yaml env.example SHA256SUMS

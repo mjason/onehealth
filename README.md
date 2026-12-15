@@ -6,6 +6,28 @@
 
 ## Docker
 
+[GitHub Packages](https://github.com/mjason/onehealth/pkgs/container/onehealth) 提供 linux/amd64 和 linux/arm64 镜像。Docker 根据平台自动选择架构。公开镜像可直接拉取，无需登录。
+
+```sh
+docker pull ghcr.io/mjason/onehealth:latest
+```
+
+### 使用 Docker Compose
+
+在新目录下载配置并启动。已克隆本仓库的用户可直接在项目目录运行最后两行。
+
+```sh
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/mjason/onehealth/main/compose.yaml
+docker compose pull
+docker compose up -d
+```
+
+打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.1.0`。
+
+从旧版离线部署切换时，保留原 .env 和 health 卷，在原目录将旧 compose.yaml 备份后换成仓库版本。自定义过端口或挂载时先合并更改。
+
+### 离线安装
+
 1. 从 [GitHub Releases](https://github.com/mjason/onehealth/releases/latest) 下载 `compose.yaml`、`SHA256SUMS` 和一个适配 CPU 的镜像包。Intel / AMD 选 amd64，Apple Silicon 与 ARM64 服务器选 arm64。需要运行 Linux 容器。
 2. 在同一目录校验并载入镜像。ARM 用户将命令中的 amd64 替换为 arm64。macOS 可用 `shasum -a 256` 对照 SHA256SUMS。
 
@@ -30,7 +52,7 @@ OH_UPLOAD_URL=http://127.0.0.1:8732/apple
 
 修改后执行 `docker compose up -d --force-recreate`。跨设备时将 ONEHEALTH_IP 换成宿主机的可信 VPN 地址，并将 OH_UPLOAD_URL 改为手机能访问的完整地址。Web 和快捷指令分别使用 8731 和 8732 端口。Docker 内部使用通配监听，宿主机只发布到指定地址。使用自建反向代理时参阅下方配置。
 
-容器以 UID 10001 运行，命名卷 health 挂在 /data，包含 library 资料库、会话及高驰授权。升级前停服备份整个卷。不要使用 `docker compose down -v`，它会删除数据卷。升级时下载新版 compose.yaml 和镜像，在原目录载入并执行 `docker compose up -d`。
+容器以 UID 10001 运行，命名卷 health 挂在 /data，包含 library 资料库、会话及高驰授权。升级前停服备份整个卷。不要使用 `docker compose down -v`，它会删除数据卷。离线升级时下载新版 compose.yaml 和镜像，在原目录载入并执行 `docker compose up -d`。
 
 ## 构建与启动
 
