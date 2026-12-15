@@ -7,10 +7,16 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([sys.executable,Path(__file__).resolve().parents[1]/'Shortcuts/web.py',dest],check=True)
     workflow=plistlib.loads(dest.read_bytes())
 assert [q['ActionIndex'] for q in workflow['WFWorkflowImportQuestions']]==[0]
-for i,want in [(1,"https://vpn.test/apple"),(2,"testkey")]:
-    params=workflow["WFWorkflowActions"][i]["WFWorkflowActionParameters"]
-    assert params["WFReplaceTextRegularExpression"]
-    assert re.sub(params["WFReplaceTextFind"]["Value"]["string"],"","https://vpn.test/apple|testkey")==want
+actions=workflow['WFWorkflowActions']
+params=[a['WFWorkflowActionParameters'] for a in actions]
+assert params[0]['WFTextActionText'] and workflow['WFWorkflowImportQuestions'][0]['ParameterKey']=='WFTextActionText'
+split=next(p for p in params if 'WFTextCustomSeparator' in p)
+assert split['WFTextCustomSeparator']=='|'
+assert split['text']['WFSerializationType']=='WFTextTokenString'
+assert split['text']['Value']['attachmentsByRange']['{0, 1}']['OutputUUID']==params[0]['UUID']
+assert [p['WFItemSpecifier'] for p in params if 'WFItemSpecifier' in p]==['First Item','Last Item']
+assert not any(a['WFWorkflowActionIdentifier'].endswith(('ask','text.match')) for a in actions)
+assert 'AskEachTime' not in str(actions)
 requests=[]
 stack, seen, saves, windows = [], set(), [], []
 for action in workflow['WFWorkflowActions']:
@@ -34,7 +40,15 @@ for action in workflow['WFWorkflowActions']:
         headers=str(params['WFHTTPHeaders'])
         assert 'Authorization' in headers and 'Bearer ' in headers
         if params['WFHTTPMethod']=='POST':
-            assert 'X-OH-Time' in headers and params['WFHTTPBodyType']=='File'
+            assert 'X-OH-Time' in headers and params['WFHTTPBodyType']=='JSON'
+            assert 'WFRequestVariable' not in params
+            field,=params['WFJSONValues']['Value']['WFDictionaryFieldValueItems']
+            assert field['WFItemType']==0 and field['WFKey']['Value']['string']=='onehealthPayload'
+            ref=field['WFValue']['Value']['attachmentsByRange']['{0, 1}']['OutputUUID']
+            doc=next(p for p in workflow['WFWorkflowActions'] if p['WFWorkflowActionParameters']['UUID']==ref)
+            template=doc['WFWorkflowActionParameters']['WFTextActionText']['Value']['string']
+            assert template.startswith('{"schema":2,"batches":{')
+            assert ('"StepCount"' in template)==params['WFURL']['Value']['string'].endswith('/daily')
         requests.append((params['WFHTTPMethod'],params['WFURL']['Value']['string'].split('/')[-1]))
 assert not stack
 assert requests==[(method,path) for path in ('daily','history') for method in ('GET','POST')]

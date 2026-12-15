@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDate};
 pub fn filter(
     scope: &Value,
@@ -58,10 +58,20 @@ pub fn filter(
 use crate::engine::get;
 use std::path::Path;
 use subtle::ConstantTimeEq;
-const TOOLS: [(&str, &str); 4] = [
+const TOOLS: [(&str, &str); 8] = [
     (
         "metric_catalog",
         "查询已授权指标的名称、单位、覆盖日期与训练数量",
+    ),
+    (
+        "heart_rate",
+        "按 day (YYYY-MM-DD) 分页查询 Apple Watch 原始心率",
+    ),
+    ("sleep_stages", "查询指定 day 对应的睡眠阶段"),
+    ("training_load", "按 day 查询高驰训练负荷"),
+    (
+        "workout_samples",
+        "按 workouts 返回的 start 原值读取分圈与缓存的 FIT 采样。相对坐标需单独授权",
     ),
     ("daily_metrics", "查询指定时间内的 Apple Watch 每日健康指标"),
     ("workouts", "查询授权范围内的训练摘要"),
@@ -71,10 +81,29 @@ fn list() -> Value {
     json!(TOOLS.map(|(name,description)|{
  let mut properties=json!({"days":{"type":"integer","minimum":1,"maximum":366,"default":14},"end":{"type":"string","format":"date"}});
  let mut required=vec![];
+ if matches!(name,"heart_rate"|"sleep_stages"|"training_load"){properties=json!({"day":{"type":"string","format":"date"}});required.push("day")}
+ if name=="workout_samples"{properties=json!({"start":{"type":"string","format":"date-time"}});required.push("start")}
+ if matches!(name,"heart_rate"|"workout_samples"){properties["offset"]=json!({"type":"integer","minimum":0});properties["limit"]=json!({"type":"integer","minimum":1,"maximum":500,"default":200})}
  if name=="metric_trend"{properties["metric"]=json!({"type":"string"});required.push("metric")}
  if name=="daily_metrics"{properties["metrics"]=json!({"type":"array","items":{"type":"string"},"maxItems":50})}
  json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required},"annotations":{"readOnlyHint":true,"destructiveHint":false}})
  }))
+}
+fn page(points: &[Value], args: &Value) -> Result<Value> {
+    let param = |key: &str, default: usize| -> Result<usize> {
+        Ok(args
+            .get(key)
+            .map(|n| n.as_u64().context("integer"))
+            .transpose()?
+            .map_or(default, |x| x as usize))
+    };
+    let offset = param("offset", 0)?;
+    let limit = param("limit", 200)?;
+    ensure!((1..=500).contains(&limit) && offset <= points.len());
+    let end = (offset + limit).min(points.len());
+    Ok(
+        json!({"total":points.len(),"offset":offset,"next":(end<points.len()).then_some(end),"points":&points[offset..end]}),
+    )
 }
 fn query(root: &Path, p: &Value) -> Result<Value> {
     let report = get(&root.join("report.json"))?;
@@ -86,7 +115,12 @@ fn query(root: &Path, p: &Value) -> Result<Value> {
         .map(str::parse::<NaiveDate>)
         .transpose()?
         .unwrap_or(today);
-    let days = a["days"].as_i64().unwrap_or(14);
+    ensure!(end <= today && end >= today - chrono::Duration::days(366));
+    let days = if p["name"] == "workout_samples" {
+        366
+    } else {
+        a["days"].as_i64().unwrap_or(14)
+    };
     let (mut data, units, workouts) = filter(
         scope,
         &report["daily"],
@@ -104,7 +138,66 @@ fn query(root: &Path, p: &Value) -> Result<Value> {
             .collect()
     };
     match p["name"].as_str().unwrap_or("") {
+        "heart_rate" | "sleep_stages" | "training_load" => {
+            let name = p["name"].as_str().unwrap();
+            let key = match name {
+                "heart_rate" => "heartRate",
+                "sleep_stages" => "sleep",
+                _ => "loads",
+            };
+            ensure!(scope[key] == true);
+            let date: NaiveDate = a["day"].as_str().context("day")?.parse()?;
+            ensure!(
+                date <= today
+                    && date >= today - chrono::Duration::days(scope["days"].as_i64().unwrap() - 1)
+            );
+            if name == "heart_rate" {
+                let points = engine::heart_rate(root, date)?;
+                return Ok(
+                    json!({"day":date,"columns":["timestampMs","bpm"],"samples":page(&points,a)?}),
+                );
+            }
+            let file = get(&root.join(format!("summary/{key}.json")))?;
+            return Ok(
+                json!({"day":date,"data":file[date.to_string()],"timeBasis":if key=="sleep"{"minutes since previous local noon"}else{"daily"}}),
+            );
+        }
+        "workout_samples" => {
+            ensure!(scope["workouts"] == true && scope["samples"] == true);
+            let start = a["start"].as_str().context("start")?;
+            ensure!(workouts.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|w| w["start"] == start && w["corosKind"].is_number())
+            }));
+            let mut result =
+                json!({"start":start,"training":get(&root.join("summary/training.json"))?[start]});
+            if let Ok(track) = track::cached(root, start.parse()?) {
+                let mut batch = page(track["points"].as_array().context("track")?, a)?;
+                let mut columns = track::COLUMNS.to_vec();
+                if scope["gps"] != true {
+                    columns.drain(1..3);
+                    for row in batch["points"].as_array_mut().unwrap() {
+                        let values = row.as_array_mut().context("point")?;
+                        ensure!(values.len() == track::COLUMNS.len());
+                        values.drain(1..3);
+                    }
+                }
+                result["columns"] = json!(columns);
+                result["samples"] = batch;
+                result["laps"] = track["laps"].clone();
+                result["exercises"] = track["exercises"].clone();
+            } else {
+                result["notice"] = json!("暂无本地 FIT 缓存，请先在 Web 中打开这次训练")
+            }
+            return Ok(result);
+        }
         "metric_catalog" => {
+            out["detailAccess"] = json!(
+                ["heartRate", "sleep", "loads", "samples", "gps"]
+                    .into_iter()
+                    .filter(|k| scope[*k] == true)
+                    .collect::<Vec<_>>()
+            );
             out["metrics"]=json!(scope["metrics"].as_array().unwrap().iter().filter_map(Value::as_str).map(|k|{let values=points(k);json!({"name":k,"unit":units[k],"count":values.len(),"first":values.first().map(|v|&v["day"]),"last":values.last().map(|v|&v["day"])})}).collect::<Vec<_>>());
             out["workoutsAllowed"] = scope["workouts"].clone();
             out["workoutCount"] = json!(workouts.as_array().unwrap().len())
@@ -210,6 +303,50 @@ pub async fn listen(root: PathBuf, ip: String, token: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fine_grained_access() -> Result<()> {
+        let root = std::env::temp_dir().join(service::random());
+        let today = Local::now().date_naive();
+        let start = chrono::Utc::now() - chrono::Duration::days(1);
+        let mut report = json!({"scope":{"days":3,"workouts":true,"metrics":[]},"workouts":[{"start":start,"corosKind":100}]});
+        let file = root.join("report.json");
+        engine::save(&file, &report)?;
+        let hr = json!({"name":"heart_rate","arguments":{"day":today}});
+        let sample = json!({"name":"workout_samples","arguments":{"start":start}});
+        assert!(query(&root, &hr).is_err());
+        assert!(query(&root, &sample).is_err());
+        report["scope"]["heartRate"] = json!(true);
+        report["scope"]["samples"] = json!(true);
+        engine::save(&file, &report)?;
+        assert!(query(&root, &hr).is_ok());
+        assert!(
+            query(
+                &root,
+                &json!({"name":"heart_rate","arguments":{"day":today-chrono::Duration::days(3)}})
+            )
+            .is_err()
+        );
+        engine::save(&root.join("summary/training.json"), &json!({}))?;
+        engine::save(
+            &root.join("coros/coros.json"),
+            &json!({"ids":{"1":100},"activities":{"coros-1":{"start":start.timestamp_millis() as f64/1000.}}}),
+        )?;
+        engine::save(
+            &root.join("coros/tracks/1.json"),
+            &json!({"points":[[0,111,222,10,2,123,0,0,0,0,0,0]]}),
+        )?;
+        let res = query(&root, &sample)?;
+        assert_eq!(
+            res["samples"]["points"][0],
+            json!([0, 10, 2, 123, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(res["columns"][3], "bpm");
+        report["scope"]["gps"] = json!(true);
+        engine::save(&file, &report)?;
+        assert_eq!(query(&root, &sample)?["samples"]["points"][0][1], 111);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn limited_scope() {
         let today = Local::now().date_naive();

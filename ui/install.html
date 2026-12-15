@@ -21,14 +21,22 @@ small{overflow-wrap:anywhere} [hidden]{display:none}
 <textarea readonly rows="3" id="config" aria-label="配对配置"></textarea>
 <button id="copy">复制整段配置</button>
 <strong>2　添加快捷指令</strong>
-<p>在「文件」的下载目录打开指令，将配置粘贴到导入提示框。没有提示时，编辑指令的第一个文本。</p>
-<a href="OneHealth.shortcut" download>下载 OneHealth Web</a>
+<p>在「文件 → 下载项」打开指令，已安装旧版请选择替换。按提示粘贴整段配置。若没有提示，点指令右上角的「…」，替换第一步「文本」里的占位内容，保存后再运行。请勿把令牌填进运行时的空白弹窗。</p>
+<a href="OneHealth.shortcut" download>下载 OneHealth Web · JSON 上传版</a>
 <strong>3　解锁并运行</strong>
 <p>允许读取健康数据和访问服务器。如遇共享数量限制，在「设置 → App → 快捷指令 → 高级」允许共享大量数据。</p>
+<a href="shortcuts://run-shortcut?name=OneHealth%20Web">运行 OneHealth Web</a>
+<p>回到数据中心确认「日常同步」时间已更新。若没有收到请求，请检查指令首个文本和网络。</p>
+</section>
+<section><strong>设置定时同步</strong>
+<p>在 iPhone「快捷指令 → 自动化 → ＋ → 特定时间」选择每天、立即运行，选取 OneHealth Web。</p>
+<b>08:00 · 12:00 · 18:00 · 23:00</b>
+<p>建议分别创建四条自动化。已有自动化请检查指令名称。到点时手机需要能访问服务器。</p>
 </section><p id="status" role="status"></p>
 </main>
 <script>
 const el=id=>document.getElementById(id), nonce=location.hash.slice(1);
+if(!nonce){el("claim").disabled=true;el("status").textContent="缺少配对码，请重新扫描数据中心的二维码。"}
 history.replaceState(null,"",location.pathname);
 el("server").textContent=location.origin;
 el("claim").onclick=async()=>{

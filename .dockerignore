@@ -6,6 +6,9 @@
 !src/*.rs
 !ui/
 !ui/*.html
+!ui/favicon.ico
+!ui/favicon.svg
+!ui/apple-touch-icon.png
 !ui/src/
 !ui/src/*.tsx
 !ui/src/*.css

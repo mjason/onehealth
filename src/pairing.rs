@@ -17,6 +17,15 @@ impl Ticket {
             && key.len() == 64
             && bool::from(self.digest.ct_eq(&Sha256::digest(key.as_bytes())))
     }
+    pub fn phase(&self) -> &'static str {
+        if self.until <= Instant::now() {
+            "expired"
+        } else if self.claimed {
+            "claimed"
+        } else {
+            "scan"
+        }
+    }
     fn new(key: &str, claimed: bool) -> Self {
         Self {
             digest: Sha256::digest(key.as_bytes()).into(),
@@ -67,6 +76,7 @@ pub async fn start(svc: &service::Service) -> Result<Json<Value>, Code> {
         }
     }
     *svc.ticket.lock().await = Some(Ticket::new(&nonce, false));
+    *svc.apple_event.lock().await = None;
     Ok(Json(json!({"qr":path,"size":qr.size()+8,"url":url})))
 }
 async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>, Code> {
@@ -79,6 +89,7 @@ async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Result<Json<
     }
     let token = service::random();
     *lock = Some(Ticket::new(&token, true));
+    *s.svc.apple_event.lock().await = None;
     Ok(Json(
         json!({"config":format!("{}|{token}",address(s.svc.ingest))}),
     ))

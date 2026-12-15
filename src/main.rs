@@ -1,3 +1,4 @@
+mod access;
 mod config;
 mod conversation;
 mod coros;
@@ -7,8 +8,12 @@ mod gateway;
 mod mcp;
 mod monitor;
 mod pairing;
+mod plan;
 mod research;
 mod service;
+mod track;
+mod stream;
+mod weather;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -27,11 +32,13 @@ use tokio_rustls::TlsAcceptor;
 type Error = Box<dyn std::error::Error>;
 struct Config {
     svc: service::Service,
+    login: Option<access::Login>,
 
     tls: bool,
     bind: SocketAddr,
     key: Option<String>,
     http: reqwest::Client,
+    weather: weather::Cache,
     busy: tokio::sync::Semaphore,
 }
 type Shared = Arc<Config>;
@@ -97,7 +104,15 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Response {
             }
         }
     }
-    let mut res = next.run(req).await;
+    let protected = req.uri().path().starts_with("/api/") && req.uri().path() != "/api/login";
+    let mut res = if protected
+        && let Some(auth) = &s.login
+        && !auth.accepts(h).await
+    {
+        Code::UNAUTHORIZED.into_response()
+    } else {
+        next.run(req).await
+    };
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -121,6 +136,7 @@ async fn overview(State(s): State<Shared>) -> Result<Json<Value>, Code> {
     .unwrap_or_default();
     v["assistant"] = json!(s.key.is_some());
     v["mtls"] = json!(s.tls);
+    v["tokenLogin"] = json!(s.login.is_some());
     v["updated"] = json!(
         tokio::fs::metadata(s.svc.summary())
             .await
@@ -154,7 +170,7 @@ fn payload(chat: Chat) -> Option<Value> {
     }
     Some(
         json!({"model":"deepseek-flash","input":chat.messages,"stream":false,
- "instructions":"你是 OneHealth 私人运动与健康记录助理。默认中文简洁回答。历史消息可能是节选，按日期区分过去和现在，未提供的信息不要假定已知。仅分析用户问题涉及的记录，区分观察、推测与数据缺口。样本缺失不代表零。区分 Apple Watch 健康数据与高驰训练数据。不得杜撰读数或医生诊断，不用设备估值推断生理年龄。无法执行任何设备操作。",
+ "instructions":"你是 OneHealth 私人运动与健康记录助理。默认中文简洁回答。历史消息可能是节选，按日期区分过去和现在，未提供的信息不要假定已知。仅分析用户问题涉及的记录，区分观察、推测与数据缺口。样本缺失不代表零。区分 Apple Watch 健康数据与高驰训练数据。不得杜撰读数或医生诊断，不用设备估值推断生理年龄。不能直接修改设备或日历，高驰写入必须经用户在草案卡片确认。",
  "max_output_tokens":2048}),
     )
 }
@@ -186,6 +202,7 @@ async fn asset(uri: axum::http::Uri) -> Response {
         | "/overview"
         | "/metrics"
         | "/workouts"
+        | "/workouts/detail"
         | "/assistant"
         | "/assistant/monitors"
         | "/assistant/memory"
@@ -193,6 +210,21 @@ async fn asset(uri: axum::http::Uri) -> Response {
         | "/data" => (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             include_str!("../ui/index.html"),
+        )
+            .into_response(),
+        "/favicon.ico" => (
+            [(header::CONTENT_TYPE, "image/x-icon")],
+            include_bytes!("../ui/favicon.ico").as_slice(),
+        )
+            .into_response(),
+        "/favicon.svg" => (
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            include_bytes!("../ui/favicon.svg").as_slice(),
+        )
+            .into_response(),
+        "/apple-touch-icon.png" => (
+            [(header::CONTENT_TYPE, "image/png")],
+            include_bytes!("../ui/apple-touch-icon.png").as_slice(),
         )
             .into_response(),
         "/app.js" => (
@@ -203,6 +235,16 @@ async fn asset(uri: axum::http::Uri) -> Response {
         "/Center.js" => (
             [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
             include_str!(concat!(env!("OUT_DIR"), "/Center.js")),
+        )
+            .into_response(),
+        "/AssistantUI.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_str!(concat!(env!("OUT_DIR"), "/AssistantUI.js")),
+        )
+            .into_response(),
+        "/Track.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_str!(concat!(env!("OUT_DIR"), "/Track.js")),
         )
             .into_response(),
         "/icons.js" => (
@@ -240,11 +282,13 @@ async fn serve() -> Result<(), Error> {
     let addr: SocketAddr = env::var("OH_BIND")
         .unwrap_or("127.0.0.1:8731".into())
         .parse()?;
-    if tls.is_none() && !addr.ip().is_loopback() {
+    if tls.is_none() && !addr.ip().is_loopback() && env::var_os("OH_WEB_TOKEN").is_none() {
         eprintln!("HTTP 未启用身份认证，请仅在受信任的网络内使用。");
     }
+    let svc = service::Service::new()?;
     let cfg = Arc::new(Config {
-        svc: service::Service::new()?,
+        login: access::Login::load(&svc.root)?,
+        svc,
 
         tls: tls.is_some(),
         bind: addr,
@@ -253,6 +297,7 @@ async fn serve() -> Result<(), Error> {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
             .build()?,
+        weather: Default::default(),
         busy: tokio::sync::Semaphore::new(1),
     });
     let listener = TcpListener::bind(addr).await?;
@@ -270,11 +315,18 @@ async fn serve() -> Result<(), Error> {
     });
     let app = Router::new()
         .merge(service::routes())
+        .route(
+            "/api/login",
+            post(access::login).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route("/api/logout", post(access::logout))
         .route("/api/overview", get(overview))
         .route(
             "/api/research",
             get(research::status).post(research::change),
         )
+        .route("/api/weather",post(weather::forecast))
+        .route("/api/assistant/coros", post(conversation::coros))
         .route("/api/monitors", get(monitor::status).post(monitor::change))
         .route(
             "/api/assistant",
@@ -319,6 +371,7 @@ mod tests {
             "/overview",
             "/metrics?days=30",
             "/workouts/",
+            "/workouts/detail?workout=2026-01-01T00:00:00Z",
             "/assistant",
             "/assistant/monitors",
             "/assistant/memory",
@@ -331,6 +384,15 @@ mod tests {
                 res.headers()[header::CONTENT_TYPE],
                 "text/html; charset=utf-8"
             );
+        }
+        for (path, mime) in [
+            ("/favicon.ico?v=1", "image/x-icon"),
+            ("/favicon.svg?v=1", "image/svg+xml"),
+            ("/apple-touch-icon.png", "image/png"),
+        ] {
+            let res = asset(path.parse().unwrap()).await;
+            assert_eq!(res.status(), Code::OK, "{path}");
+            assert_eq!(res.headers()[header::CONTENT_TYPE], mime);
         }
         for path in [
             "/api/unknown",

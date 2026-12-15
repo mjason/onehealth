@@ -189,7 +189,14 @@ impl Gateway {
         save(&self.auth, &v)?;
         Ok(v)
     }
-    pub async fn call(&self, name: &str, args: &Value) -> Result<String> {
+    pub fn identity(&self) -> Result<String> {
+        Ok(format!(
+            "{}-{}",
+            self.base,
+            field(&get(&self.auth)?, "client_id")?
+        ))
+    }
+    async fn request(&self, name: &str, args: &Value) -> Result<Value> {
         let mut v = get(&self.auth)?;
         if v["expires_at_epoch"].as_i64().unwrap_or(0) <= Utc::now().timestamp() + 60 {
             let id = field(&v, "client_id")?;
@@ -234,6 +241,20 @@ impl Gateway {
             ensure!(rpc["error"].is_null());
             result = rpc["result"].clone();
         }
+        Ok(result)
+    }
+    pub async fn fit(&self, args: &Value) -> Result<Vec<u8>> {
+        let result = self.request("downloadActivityFitFiles", args).await?;
+        let items = result["content"].as_array().context("fit response")?;
+        let data = items
+            .iter()
+            .find_map(|v| v["resource"]["blob"].as_str())
+            .context("no fit")?;
+        ensure!(data.len() <= 24 * 1024 * 1024);
+        Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
+    }
+    pub async fn call(&self, name: &str, args: &Value) -> Result<String> {
+        let result = self.request(name, args).await?;
         let text = result["content"]
             .as_array()
             .context("gateway")?

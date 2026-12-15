@@ -1,4 +1,5 @@
-import { Center, TrainingDetail } from "./Center.js";
+import {Markdown,Weather,readAnswer,type Forecast} from "./AssistantUI.js";
+import { Center, TrainingDetail, TrainingPlot } from "./Center.js";
 import { useState, useEffect, useRef, Fragment } from "./react.js";
 import { createRoot } from "./react.js";
 import {
@@ -13,15 +14,16 @@ import {
   HeartPulse,
   RefreshCw,
   ShieldCheck,
-  Send,
+  Plus, ArrowUp,
   LockKeyhole,
   Database,
   CalendarDays,
   Bike,
-  PersonStanding,
+  PersonStanding, Runner, Trail, Treadmill, Barbell, Timer, Trend, RouteLine,
 } from "./icons.js";
 type Row = Record<string, number>;
 type Workout = {
+  corosKind?: number;
   sport: string;
   source: string;
   start: string;
@@ -31,6 +33,8 @@ type Workout = {
   kcal?: number;
 };
 type Data = {
+  tokenLogin?: boolean;
+  recaps?: Record<string,string>;
   insights?: {
     date: string;
     scores: Record<string, number>;
@@ -50,7 +54,7 @@ type Data = {
 };
 
 const nav = ["健康概览", "健康指标", "训练记录", "个人助理", "数据中心"];
-const icons = [LayoutDashboard, Activity, Footprints, Orbit, Settings2];
+const icons = [LayoutDashboard, Activity, Runner, Orbit, Settings2];
 const metrics = ["睡眠", "静息心率", "HRV", "步数"];
 const symbols = [Moon, HeartPulse, Activity, Footprints];
 const colors = ["#635bd6", "#d95b49", "#088277", "#3872d6"];
@@ -344,24 +348,62 @@ function Insights({
     </div>
   );
 }
+function sportIcon(w:Workout) {
+  if(w.corosKind===101)return Treadmill;
+  if(w.sport.includes("越野"))return Trail;
+  if(w.sport.includes("跑"))return Runner;
+  if(w.sport.includes("骑"))return Bike;
+  if(w.sport.includes("力量"))return Barbell;
+  return w.sport.includes("步")?Footprints:PersonStanding;
+}
+function sportName(w:Workout) {
+  return ({100:"户外跑",101:"室内跑",102:"越野跑",200:"骑行",402:"力量训练",900:"步行"} as Record<number,string>)[w.corosKind??-1] || w.sport;
+}
+function matchesSport(w:Workout, sport:string) {
+  return sport==="全部" || w.sport===sport || sportName(w)===sport;
+}
+function WorkoutPage({workout:w, updated,recap,refresh,ask}: {ask?:(q:string)=>void;workout?:Workout; updated:number;recap?:string;refresh:()=>void}) {
+  if (!w) return <section><h2>找不到这次训练</h2><p>请返回训练记录，重新选择一次训练。</p></section>;
+  const pace = w.km && w.minutes>0 && w.sport.includes("跑") ? Math.round(w.minutes*60/w.km) : 0;
+  const stats = [
+    ...(w.km ? [["距离",w.km.toFixed(2),"km"]] : []),
+    ["时长",num(w.minutes),"分钟"],
+    ...(pace ? [["平均配速",Math.floor(pace/60)+"′"+String(pace%60).padStart(2,"0")+"″","/km"]] : []),
+    ...(w.sport.includes("骑") && w.km && w.minutes>0 ? [["平均速度",num(w.km*60/w.minutes),"km/h"]] : []),
+    ...(w.bpm ? [["平均心率",num(w.bpm),"bpm"]] : []),
+    ...(w.kcal ? [["活动能量",num(w.kcal),"kcal"]] : []),
+  ];
+  const Icon = sportIcon(w);
+  return <section className="detail">
+    <div className="row">
+      <h2><Icon/>{sportName(w)}</h2>
+      <small>{w.source}</small>
+    </div>
+    <time dateTime={w.start}>{dateOf(w)} · {new Date(w.start).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})}</time>
+    {recap && <div className="run-recap"><Trend/><div><b>跑后复盘</b>{recap}
+        {ask && <button className="link" onClick={()=>ask("请结合 "+dateOf(w)+" 这次"+sportName(w)+"的复盘（训练开始时间 "+w.start+"）、近期跑步表现和今天的恢复状态，看看今天如何训练。仅给建议。")}>结合复盘问助理 <ArrowUpRight/></button>}
+      </div></div>}
+    <dl className="workout-stats">{stats.map(([name,value,unit])=>
+      <div key={name}><dt>{name}</dt><dd>{value} <small>{unit}</small></dd></div>
+    )}</dl>
+    <TrainingDetail refresh={refresh} kind={w.corosKind} sport={w.sport} start={w.start} source={w.source} updated={updated}/>
+  </section>;
+}
+
 function Workouts({
   items,
   mini,
-  more,route,navigate,
+  more,route,navigate,recaps,
 }: {
   route: Route; navigate:(patch:Partial<Route>)=>void;
   items: Workout[];
+  recaps?: Data["recaps"];
   mini?: boolean;
   more?: () => void;
 }) {
-  const {sport,selected}=route;
-  const [count,set]=useState(20);
-  const shown=items.filter(x=>sport==="全部"||x.sport===sport);
-  const limit=Math.max(count,selected?shown.findIndex(w=>w.start===selected)+1:0);
-  const active=useRef<HTMLButtonElement>(null);
-  useEffect(()=>{
-    if(selected)active.current?.scrollIntoView({block:"center"});
-  },[selected]);
+  const {sport}=route;
+  const [limit,set]=useState<number>(()=>history.state?.workoutLimit || 20);
+  const shown=items.filter(x=>matchesSport(x,sport));
   return (
     <section className="work">
       <div className="row">
@@ -370,20 +412,7 @@ function Workouts({
           <button className="link" onClick={more}>
             查看全部 <ChevronRight />
           </button>
-        ) : (
-          <select
-            aria-label="运动类型"
-            value={sport}
-            onChange={(e) => {
-              navigate({sport:e.target.value,selected:""});
-              set(20);
-            }}
-          >
-            {["全部", ...new Set(items.map((w) => w.sport))].map((k) => (
-              <option key={k}>{k}</option>
-            ))}
-          </select>
-        )}
+        ) : <small>{shown.length} 次</small>}
       </div>
       <div className="workgrid headings">
         <span>运动</span>
@@ -395,55 +424,33 @@ function Workouts({
       </div>
       {shown.slice(0, mini ? 4 : limit).map((w, i) => {
         const key = w.start,
-          Icon = w.sport.includes("跑")
-            ? Footprints
-            : w.sport.includes("骑")
-              ? Bike
-              : PersonStanding;
+          Icon = sportIcon(w);
         return (
-          <Fragment key={key}>
-            <button
+            <button key={key}
               className="workgrid"
-              ref={selected===key?active:null}
-              onClick={() => navigate({selected:key===selected?"":key})}
-              aria-expanded={key === selected}
+              onClick={() => navigate({page:2, selected:key})}
             >
               <strong>
                 <i>
                   <Icon />
                 </i>
-                {w.sport}
+                {sportName(w)}
               </strong>
               <span>{dateOf(w).slice(mini ? 5 : 0)}</span>
               <span>{w.km ? num(w.km) + " km" : "—"}</span>
               <span>{num(w.minutes)} 分钟</span>
               <span>{w.bpm ? num(w.bpm) + " bpm" : "—"}</span>
               <ChevronRight />
+              {recaps?.[key] && <span className="recap-line">{recaps[key]}</span>}
             </button>
-            {selected === key && (
-              <div className="detail">
-                {w.source} · {dateOf(w)} · {num(w.minutes)} 分钟 ·{" "}
-                {w.kcal ? num(w.kcal) + " kcal" : "无能量记录"} · 平均心率{" "}
-                {num(w.bpm)} bpm{" "}
-                {w.km && w.sport.includes("跑")
-                  ? " · 配速 " +
-                    Math.floor(Math.round((w.minutes * 60) / w.km) / 60) +
-                    "′" +
-                    String(Math.round((w.minutes * 60) / w.km) % 60).padStart(
-                      2,
-                      "0",
-                    ) +
-                    "″/km"
-                  : ""}
-                <TrainingDetail start={w.start} />{" "}
-              </div>
-            )}
-          </Fragment>
         );
       })}
       {!shown.length && <p>暂无训练记录</p>}
       {!mini && shown.length > limit && (
-        <button className="link" onClick={() => set(limit + 30)}>
+        <button className="link" onClick={() => {
+          history.replaceState({...history.state, workoutLimit:limit+30},"");
+          set(limit+30);
+        }}>
           加载更多
         </button>
       )}
@@ -455,17 +462,66 @@ type Monitor = {
   current:{value:number|null;unit:string;samples:number};prior:{value:number|null}
 };
 const operations:Record<string,string>={mean:"均值",median:"中位数",min:"最低",max:"最高",trend:"日趋势",sum:"总计"};
+type Segment = number[] | [number,number[][]];
+type TrainingDraft = {
+  id:string; state:string; message?:string;
+  draft:{date:string;sport:number;name:string;description:string;reason:string;sections:Segment[]}
+};
+function segmentText(s:Segment):string{
+  if(Array.isArray(s[1]))return s[0]+" 组 ×（"+s[1].map(segmentText).join(" ＋ ")+"）";
+  const [kind,target,value,mode,a,b]=s as number[];
+  const duration=target===2?(value%60===0?value/60+" 分钟":value+" 秒"):target===3?"爬升 "+value+" 米":value+" 米";
+  const format=(v:number)=>mode===2?Math.floor(v/60)+"′"+String(v%60).padStart(2,"0")+"″":String(v);
+  const intensity=mode?["","心率","配速","","功率"][mode]+(b==null?" Z"+a:" "+format(a)+(a===b?"":"–"+format(b))+({1:" bpm",2:"/km",4:" W"}[mode])):"不设强度";
+  return ["","热身","训练","恢复","冷身"][kind]+" · "+duration+" · "+intensity
+}
+function TodayCard({item,save,blocked,today}:{today:string;item:TrainingDraft;save:(v:Exchange[])=>void;blocked:boolean}){
+  const [review,setReview]=useState<{ticket:string;calendar:string}|null>(null);
+  const [working,work]=useState(""), [error,fail]=useState("");
+  const d=item.draft;
+  const active=item.state==="draft"&&d.date===today;
+  async function act(action:string){
+    work(action);fail("");
+    try{
+      const r=await fetch("/api/assistant/coros",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},body:JSON.stringify({action,id:item.id,ticket:review?.ticket})});
+      if(!r.ok)throw Error(r.status===422?"日期或健康记录已变化，请重新安排。":r.status===409?"确认已失效、日历已变化或今天已提交，请重新核对。":r.status===423||r.status===429?"同步或对话进行中，请稍后再试。":"无法核对，请检查高驰登录和网络。");
+      const data=await r.json();
+      if(action==="review")setReview(data);
+      else{setReview(null);save(data.history)}
+    }catch(e){setReview(null);fail(e instanceof Error?e.message:"连接中断，请先检查高驰日历。")}
+    finally{work("")}
+  }
+  return <article className="today-plan">
+    <div className="row"><small>高驰 · {d.date} · {["","跑步","骑行","","","越野跑"][d.sport]}</small>
+      <strong>{active?"待确认":item.state==="draft"?"已过期":item.state==="superseded"?"已被新草案替换":item.state==="sent"?"已写入":item.state==="discarded"?"已放弃":"请到高驰核对"}</strong></div>
+    <h3>{d.name}</h3><p>{d.description}</p>
+    <ol>{d.sections.map((s,i)=><li key={i}>{segmentText(s)}</li>)}</ol>
+    <div className="rationale"><Markdown text={d.reason}/></div>
+    {active&&review&&<div className="calendar-review"><strong>写入前核对</strong><p>{review.calendar}</p><small>仅向高驰发送今天的日期、项目、名称、课程说明和分段。确认有效期 5 分钟。</small></div>}
+    {!active&&item.message&&<p>{item.message}</p>}
+    {active&&<div className="agent-tabs">
+      <button disabled={blocked||!!working} onClick={()=>act(review?"confirm":"review")}>{working==="review"?"正在核对…":working==="confirm"?"正在提交…":review?"确认写入今天的高驰日历":"检查今日日历"}</button>
+      <button disabled={blocked||!!working} onClick={()=>act("discard")}>放弃草案</button>
+    </div>}
+    {error&&<p role="alert">{error}</p>}
+  </article>
+}
 type Exchange = {
   at: string;
   question: string;
   answer: string;
-  calculations: {code:string; result:unknown}[];
+  calculations: ({code:string; result:unknown}&Partial<TrainingDraft>)[];
 };
-function Assistant({visible,d,day,draft,edit,panel,setPanel}: {
+function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshControl,today}: {
+  dateControl: JSX.Element; refreshControl: JSX.Element; today:string;
   panel:string;setPanel:(p:string)=>void;
   visible:boolean; d:Data; day:string; draft:string; edit:(text:string)=>void
 }) {
   const [memory,setMemory]=useState<{memories:string[];digest:string;covered:number}>({memories:[],digest:"",covered:0}),
+    [serverDay,setServerDay]=useState(""),
+    [weather,setWeather]=useState<Forecast|null>(null),
+    [partial,setPartial]=useState(""),
+    [stage,setStage]=useState(""),
     [lab,setLab]=useState<Lab|null>(null),
     [tools,setTools]=useState<Record<string,Monitor>>({}),
     [history, save] = useState<Exchange[]>([]),
@@ -491,7 +547,8 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel}: {
         if (!res.ok) throw Error();
         const data = await res.json();
         if (abort.signal.aborted) return;
-        save(old=>old.length===data.history.length?old:data.history);
+        setServerDay(data.today);
+        save(old=>old.length===data.history.length&&old.every((h,i)=>h.calculations.every((c,j)=>c.state===data.history[i].calculations[j]?.state))?old:data.history);
         setMemory({memories:data.memories,digest:data.digest,covered:data.covered});
         const monitors=await fetch("/api/monitors",{headers:{"X-OneHealth":"1"},signal:abort.signal});
         if(monitors.ok)setTools(await monitors.json());
@@ -511,13 +568,18 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel}: {
     refresh();
     window.addEventListener("focus",refresh);
     return ()=>{abort.abort();clearTimeout(timer);window.removeEventListener("focus",refresh)};
-  },[visible,busy]);
+  },[visible,busy,d]);
   useEffect(()=>{
-    if(visible)follow.current=true;
+    if(!visible||!log.current)return;
+    follow.current=true;
+    const target=log.current;
+    const resize=new ResizeObserver(()=>{if(follow.current)target.scrollTop=target.scrollHeight});
+    resize.observe(target);
+    return ()=>resize.disconnect();
   },[visible]);
   useEffect(()=>{
     if(visible&&follow.current&&log.current)log.current.scrollTop=log.current.scrollHeight;
-  },[visible,busy,pending,history]);
+  },[visible,busy,pending,history,partial,stage]);
   const updateLab=async(change:object)=>{
     try{
       const res=await fetch("/api/research",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},body:JSON.stringify(change)});
@@ -535,29 +597,83 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel}: {
   const send=async()=>{
     if (!ready||busy||pending||offline||!d.assistant||!draft.trim())return;
     follow.current=true;
-    wait(true);fail("");setPanel("");
+    wait(true);fail("");open("");setPanel("");setPartial("");setStage("正在分析…");
     try {
       const res=await fetch("/api/assistant",{
-        method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},
-        body:JSON.stringify({question:draft.trim(),revision:history.length,selected:day})
+        method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json","Accept":"application/x-ndjson"},
+        body:JSON.stringify({question:draft.trim(),revision:history.length,selected:day,weather:weather&&weather.until>Date.now()?weather.id:undefined})
       });
       if(!res.ok)throw Error(res.status===400?"请检查输入，不要发送密码、密钥或超长内容。":res.status===409?"对话已在其他设备更新，请确认后再发送。":
         res.status===429?"助理正在回答上一条问题。":
         res.status===507?"未能保存本次对话，请检查服务器存储空间。":"发送失败，请检查服务端密钥、余额及网络。");
-      const data=await res.json();
-      save(data.history);edit("");
+      const data=await readAnswer(res,(text,label)=>{setPartial(text);setStage(label)});
+      setServerDay(data.today);save(data.history);edit("");
     }catch(e){fail(e instanceof Error?e.message:"连接失败，请重试。")}
     finally{wait(false)}
   };
+  const [popup,open]=useState("");
+  const box=useRef<HTMLDivElement>(null);
+  const menu=panel?"tools":popup;
+  const toggle=(next:string)=>{
+    if(panel)setPanel("");
+    open(menu===next?"":next);
+  };
+  useEffect(()=>{
+    if(!visible){open("");return}
+    if(panel&&popup)open("");
+    if(!menu)return;
+    const dismiss=(e:Event)=>{
+      if(e instanceof KeyboardEvent?e.key==="Escape":!box.current?.contains(e.target as Node)){
+        open("");if(panel)setPanel("");
+      }
+    };
+    document.addEventListener("click",dismiss);
+    document.addEventListener("keydown",dismiss);
+    return ()=>{document.removeEventListener("click",dismiss);document.removeEventListener("keydown",dismiss)};
+  },[visible,menu,panel,setPanel]);
   if(!visible)return null;
-  return <div className="chat">
-    <div className="agent-panel">
+  const greeting=ready&&!history.length&&!busy&&!pending;
+  return <div className={greeting?"chat new-chat":"chat"} role="region" aria-label="个人助理">
+    <div className="messages" ref={log} role="log" aria-live="polite"
+      onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<80}}>
+      {!ready&&!offline&&<p>正在读取对话…</p>}
+      {greeting&&<div className="greeting">
+        <h2>今天想聊点什么？</h2>
+        {Object.keys(tools).length>0&&<div className="quick-stats">
+          {Object.entries(tools).slice(0,2).map(([k,t])=><button key={k} onClick={()=>setPanel("tools")}>
+            <small>{t.spec.days} 天{t.spec.metric}{operations[t.spec.op]}</small>
+            <b>{t.failed?"待修复":t.current.value==null?"暂无记录":t.current.value+" "+t.current.unit}</b>
+          </button>)}
+        </div>}
+      </div>}
+      {history.map((h,i)=><Fragment key={h.at}>
+        {(i===0||local(new Date(h.at))!==local(new Date(history[i-1].at)))&&
+          <small className="chat-date">{local(new Date(h.at))}</small>}
+        {h.question&&<div className="msg user">{h.question}</div>}
+        <div className="reply">
+          <div className="author" title={new Date(h.at).toLocaleString("zh-CN")}><Orbit/></div><div className="answer-body">{!h.question&&<strong>研究动态</strong>}
+          {h.calculations.length>0&&<details><summary>工具调用 · {h.calculations.length} 次</summary>
+            {h.calculations.map((c,n)=><div key={n}><small>code_eval · {n+1}</small><pre>{c.code}</pre><small>{c.draft?"本地草案状态":"返回给 DeepSeek 的结果"}</small><pre>{JSON.stringify(c.result,null,2)}</pre></div>)}
+          </details>}
+          {h.calculations.some(c=>c.draft)?h.calculations.map(c=>c.draft&&<TodayCard today={serverDay} key={c.id} item={c as TrainingDraft} save={save} blocked={busy||pending||offline}/>):<Markdown text={h.answer}/>}</div>
+        </div>
+      </Fragment>)}
+      {busy&&<div className="msg user">{draft}</div>}
+      {busy&&partial?<div className="reply streaming"><div className="author"><Orbit/></div><div className="answer-body"><Markdown text={partial}/></div></div>:(pending||busy)&&<div className="thinking"><Orbit/>{busy?stage:"正在分析…"}</div>}
+    </div>
+    <div className="composer">
+      {!d.assistant&&<p className="warning">请在服务端 .env 设置 DEEPSEEK_API_KEY 并重启。</p>}
+      {offline&&<p role="alert">暂时无法读取对话，正在重连…</p>}
+      {error&&<p role="alert">{error}</p>}
+      <div className="input-wrap" ref={box}>
+        {menu==="tools"&&(<div className="agent-panel composer-flyout">
       <div className="agent-tabs">
         <button aria-expanded={panel==="tools"} onClick={()=>setPanel(panel==="tools"?"":"tools")}><Activity/>监控 · {Object.keys(tools).length}</button>
         <button aria-expanded={panel==="memory"} onClick={()=>setPanel(panel==="memory"?"":"memory")}><Database/>记忆 · {memory.memories.length}</button>
         <button aria-expanded={panel==="lab"} onClick={()=>setPanel(panel==="lab"?"":"lab")}><Orbit/>研究</button>
         {memory.covered>0&&<small>已压缩 {memory.covered} 轮</small>}
       </div>
+      {!panel&&<p className="tool-note">DeepSeek 接收问题、记忆、部分历史和工具结果。对话保存在服务器。首次读取高驰 FIT 会使用下载额度。</p>}
       {panel==="lab"&&<div className="agent-info lab">
         {!lab?<p>正在读取研究记录…</p>:<>
           <div className="lab-head"><strong>每周自动研究</strong>
@@ -606,61 +722,30 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel}: {
           </div>
         </details>)}
       </div>}
-    </div>
-
-    <div className="messages" ref={log} role="log" aria-live="polite"
-      onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<80}}>
-      {!ready&&!offline&&<p>正在读取对话…</p>}
-      {ready&&!history.length&&!busy&&!pending&&<div className="greeting">
-        <div className="orb"><Orbit /></div>
-        <h2>今天想了解什么？</h2>
-        <p>我可以查阅你的健康和训练记录，在本机计算后回答。</p>
-        {Object.keys(tools).length>0&&<div className="quick-stats">
-          {Object.entries(tools).slice(0,2).map(([k,t])=><button key={k} onClick={()=>setPanel("tools")}>
-            <small>{t.spec.days} 天{t.spec.metric}{operations[t.spec.op]}</small>
-            <b>{t.failed?"待修复":t.current.value==null?"暂无记录":t.current.value+" "+t.current.unit}</b>
-          </button>)}
-        </div>}
-        <div className="choices">
-          {presets.map(p=><button key={p} onClick={()=>{edit(p);field.current?.focus()}}>
-            {p}<ArrowUpRight/>
-          </button>)}
-        </div>
-      </div>}
-      {history.map((h,i)=><Fragment key={h.at}>
-        {(i===0||local(new Date(h.at))!==local(new Date(history[i-1].at)))&&
-          <small className="chat-date">{local(new Date(h.at))}</small>}
-        {h.question&&<div className="msg user">{h.question}</div>}
-        <div className="reply">
-          <div className="author"><Orbit/>{h.question?"个人助理":"研究动态"}<small>{new Date(h.at).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})}</small></div>
-          {h.calculations.length>0&&<details><summary>本机计算 · {h.calculations.length} 次</summary>
-            {h.calculations.map((c,n)=><div key={n}><small>code_eval · {n+1}</small><pre>{c.code}</pre><small>返回给 DeepSeek 的结果</small><pre>{JSON.stringify(c.result,null,2)}</pre></div>)}
-          </details>}
-          <div className="msg assistant">{h.answer}</div>
-        </div>
-      </Fragment>)}
-      {busy&&<div className="msg user">{draft}</div>}
-      {(pending||busy)&&<div className="thinking"><Orbit/>正在分析…</div>}
-    </div>
-    <div className="composer">
-      {!d.assistant&&<p className="warning">请在服务端 .env 设置 DEEPSEEK_API_KEY 并重启。</p>}
-      {offline&&<p role="alert">暂时无法读取对话，正在重连…</p>}
-      {error&&<p role="alert">{error}</p>}
-      <div className="input-wrap">
-        <textarea ref={field} aria-label="输入问题" maxLength={2000} disabled={busy} value={busy?"":draft}
+    </div>)}
+        {menu==="date"&&<div className="composer-flyout date-flyout">{dateControl}{refreshControl}</div>}
+        <textarea ref={field} rows={1} onFocus={()=>{open("");if(panel)setPanel("")}} aria-label="输入问题" maxLength={2000} disabled={busy} value={busy?"":draft}
           onChange={e=>edit(e.target.value)}
           onKeyDown={e=>{
             if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){
               e.preventDefault();send();
             }
-          }} placeholder="问问睡眠、恢复，或最近一次跑步…"/>
+          }} placeholder="想聊聊今天的训练、恢复或睡眠？"/>
         <div className="input-actions">
-          <span><Orbit/> DeepSeek Flash</span>
-          <button className="send-chat" aria-label="发送给 DeepSeek" title="发送 · Shift + Enter 换行" disabled={!ready||busy||pending||offline||!d.assistant||!draft.trim()} onClick={send}><Send/></button>
+          <button aria-label="助理工具" title="监控、记忆和研究" aria-expanded={menu==="tools"} onClick={()=>toggle("tools")}><Plus/></button>
+          <button aria-label="分析日期和刷新" title={day+" · 切换日期或刷新"} aria-expanded={menu==="date"} onClick={()=>toggle("date")}><CalendarDays/>{day===today?"今天":day.slice(5).replace("-","/")}</button>
+          <Weather value={weather} change={setWeather} info={menu==="weather"} show={v=>{if(panel)setPanel("");open(v?"weather":"")}}/>
+          <button type="button" className="today-action" aria-label="今日训练" title="今日训练" disabled={busy||pending||!d.assistant} onClick={()=>{edit("结合当前可用的天气和逐小时预报、最近几次跑步复盘、此前 28 天的恢复记录及有效天数、近 7 天记录和高驰今日日历，安排今天的训练。适合休息就告诉我原因，已有训练不要重复排课，否则生成一份高驰训练草案。");field.current?.focus()}}><Runner/><span>今日训练</span></button>
+          <button className="send-chat" aria-label="发送给 DeepSeek" title="发送 · Shift + Enter 换行" disabled={!ready||busy||pending||offline||!d.assistant||!draft.trim()} onClick={send}><ArrowUp/></button>
         </div>
       </div>
-      <p>DeepSeek 接收问题、记忆、部分历史与按需查询的健康结果。对话保存在服务器。</p>
+
     </div>
+    {greeting&&<div className="choices">
+          {presets.map(p=><button key={p} onClick={()=>{edit(p);field.current?.focus()}}>
+            {p}<ArrowUpRight/>
+          </button>)}
+        </div>}
   </div>
 }
 const paths = ["/", "/metrics", "/workouts", "/assistant", "/data"];
@@ -674,7 +759,7 @@ function readRoute() {
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const panel = Object.keys(panels).find(k => panels[k] === path) || "";
   const page = panel || (path === "/" && location.hash === "#assistant")
-    ? 3 : Math.max(0, paths.indexOf(path));
+    ? 3 : path === "/workouts/detail" ? 2 : Math.max(0, paths.indexOf(path));
   const q = new URLSearchParams(location.search);
   const today = local(new Date()), date = q.get("date") || "";
   const day = /^\d{4}-\d\d-\d\d$/.test(date) && date <= today && add(date,0) === date ? date : today;
@@ -696,7 +781,7 @@ function routeUrl(r:Route) {
   if (r.page < 2 && r.span !== 7) q.set("days",String(r.span));
   if (r.page === 2 && r.sport !== "全部") q.set("sport",r.sport);
   if ((r.page === 0 || r.page === 2) && r.selected) q.set("workout",r.selected);
-  const path = r.page === 3 && r.panel ? panels[r.panel] : paths[r.page];
+  const path = r.selected && (r.page===0 || r.page===2) ? "/workouts/detail" : r.page === 3 && r.panel ? panels[r.panel] : paths[r.page];
   return path + (q.size ? "?" + q.toString() : "");
 }
 function useRoute() {
@@ -705,7 +790,7 @@ function useRoute() {
     function sync() {
       const next = readRoute(), url = routeUrl(next);
       if (url !== location.pathname+location.search+location.hash)
-        history.replaceState(null,"",url);
+        history.replaceState(history.state,"",url);
       update(next);
     }
     sync();
@@ -717,22 +802,47 @@ function useRoute() {
     };
   },[]);
   useEffect(()=>{
-    document.title = nav[route.page]+" · OneHealth";
-    if (!route.selected) window.scrollTo(0,0);
-  },[route.page]);
+    document.title = (route.selected ? "训练详情" : nav[route.page])+" · OneHealth";
+  },[route.page,route.selected]);
   function navigate(changes:Partial<Route>) {
     const url = routeUrl({...route,...changes});
     if (url === location.pathname+location.search) return;
-    history.pushState(null,"",url);
+    if (changes.selected) history.replaceState({...history.state,returnY:window.scrollY},"");
+    history.pushState(changes.selected ? {fromWorkoutList:true} : null,"",url);
     update(readRoute());
   }
   return {route,navigate};
 }
 
+function SignIn(){
+  const [token,change]=useState(""),[error,fail]=useState(""),[busy,wait]=useState(false);
+  async function submit(e:React.FormEvent){
+    e.preventDefault();
+    if(!token.trim()||busy)return;
+    if(!window.isSecureContext){fail("请使用 HTTPS 打开此页面。");return}
+    wait(true);fail("");
+    try{
+      const res=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json","X-OneHealth":"1"},body:JSON.stringify({token:token.trim()})});
+      if(!res.ok)throw Error(res.status===429?"尝试次数过多，请稍等一分钟。":"登录令牌无效，请重新输入。");
+      const check=await fetch("/api/status",{headers:{"X-OneHealth":"1"}});
+      if(!check.ok)throw Error("浏览器未保留登录状态，请检查 Cookie 设置。");
+      location.reload();
+    }catch(e){fail(e instanceof Error?e.message:"无法连接服务器");wait(false)}
+  }
+  return <div className="access-page"><form onSubmit={submit}>
+    <div className="access-brand"><Logo/>OneHealth</div>
+    <h1>登录健康资料库</h1>
+    <p>输入服务器的 Web 登录令牌。本设备将保持登录 30 天。</p>
+    <label>登录令牌<input type="password" autoComplete="current-password" placeholder="输入或粘贴令牌" required value={token} onChange={e=>change(e.target.value)}/></label>
+    {error&&<p role="alert">{error}</p>}
+    <button type="submit" disabled={busy||!token.trim()}>{busy?"正在验证…":"登录"}</button>
+  </form></div>
+}
 function App() {
+  const [locked,lock]=useState(false);
   const {route,navigate}=useRoute();
   const {page,day,metric,span,panel}=route;
-  const destination=(next:number)=>next===page?route:{...route,page:next,panel:"",selected:""};
+  const destination=(next:number)=>next===page&&!route.selected?route:{...route,page:next,panel:"",selected:""};
   const go=(next:number)=>navigate(destination(next));
   const date=(day:string)=>navigate({day,selected:""});
   const select=(metric:string)=>navigate({metric});
@@ -748,6 +858,7 @@ function App() {
       const res = await fetch("/api/overview", {
         headers: { "X-OneHealth": "1" },
       });
+      if(res.status===401){load(undefined);edit("");lock(true);return;}
       if (!res.ok) throw Error();
       load(await res.json());
       fail("");
@@ -768,7 +879,70 @@ function App() {
     edit(q);
     go(3);
   };
+  async function logout(){
+    try{
+      const res=await fetch("/api/logout",{method:"POST",headers:{"X-OneHealth":"1"}});
+      if(!res.ok&&res.status!==401)throw Error();
+      location.replace(location.origin+"/");
+    }catch{fail("退出失败，请检查连接后重试。")}
+  }
+  const detail = !!route.selected;
+  const ready = !!d;
+  useEffect(()=>{
+    if (!ready) return;
+    if (detail) {
+      window.scrollTo(0,0);
+      document.querySelector<HTMLElement>("header h1")?.focus({preventScroll:true});
+    } else if (history.state?.returnY != null) {
+      window.scrollTo(0,history.state.returnY);
+    } else window.scrollTo(0,0);
+  },[ready,page,route.selected]);
+  function backToList(){
+    if (history.state?.fromWorkoutList) history.back();
+    else navigate({page:2,selected:""});
+  }
+  if(locked)return <SignIn/>;
   const items = d?.workouts.filter((w) => dateOf(w) <= day) ?? [];
+  const dateControl=(
+            <div className="date">
+              <button aria-label="前一天" onClick={() => date(add(day, -1))}>
+                <ChevronLeft />
+              </button>
+              <label>
+                <CalendarDays />
+                {day === today ? "今天 · " : ""}
+                {day.replaceAll("-", "/")}
+                <input
+                  aria-label="日期"
+                  type="date"
+                  value={day}
+                  max={today}
+                  onClick={(e) => e.currentTarget.showPicker?.()}
+                  onChange={(e) => {
+                    if (e.target.value && e.target.value <= today)
+                      date(e.target.value);
+                  }}
+                />
+              </label>
+              <button
+                aria-label="后一天"
+                disabled={day >= today}
+                onClick={() => date(add(day, 1))}
+              >
+                <ChevronRight />
+              </button>
+            </div>
+  );
+  const refreshControl=(
+          <button
+            className="refresh"
+            onClick={refresh}
+            aria-label="刷新"
+            disabled={busy}
+          >
+            <RefreshCw />
+          </button>
+  );
   return (
     <>
       <aside>
@@ -800,53 +974,20 @@ function App() {
         <div className="privacy">
           <ShieldCheck />
           <div>
-            {d?.mtls ? "证书已验证" : "HTTP 连接"}
+            {d?.tokenLogin?"已登录":d?.mtls ? "证书已验证" : location.protocol==="https:"?"HTTPS 连接":"HTTP 连接"}
             <small>个人健康资料库</small>
           </div>
         </div>
       </aside>
       <main className={page===3?"chat-page":""}>
-        <header>
-          <h1>{nav[page]}</h1>
-          {page !== 4 && (
-            <div className="date">
-              <button aria-label="前一天" onClick={() => date(add(day, -1))}>
-                <ChevronLeft />
-              </button>
-              <label>
-                <CalendarDays />
-                {day === today ? "今天 · " : ""}
-                {day.replaceAll("-", "/")}
-                <input
-                  aria-label="日期"
-                  type="date"
-                  value={day}
-                  max={today}
-                  onClick={(e) => e.currentTarget.showPicker?.()}
-                  onChange={(e) => {
-                    if (e.target.value && e.target.value <= today)
-                      date(e.target.value);
-                  }}
-                />
-              </label>
-              <button
-                aria-label="后一天"
-                disabled={day >= today}
-                onClick={() => date(add(day, 1))}
-              >
-                <ChevronRight />
-              </button>
-            </div>
+        {page!==3&&<header>
+          {detail && <button className="link" onClick={backToList}><ChevronLeft/>返回</button>}
+          <h1 tabIndex={-1}>{detail?"训练详情":nav[page]}</h1>
+          {!detail && page !== 4 && (
+            {dateControl}
           )}
-          <button
-            className="refresh"
-            onClick={refresh}
-            aria-label="刷新"
-            disabled={busy}
-          >
-            <RefreshCw />
-          </button>
-        </header>
+          {refreshControl}
+        </header>}
         {err && <p role="alert">{err}</p>}
         {!d && !err && <p>正在读取资料库…</p>}
         {d && (
@@ -964,22 +1105,23 @@ function App() {
             {page === 1 && metric === "睡眠" && (
               <SleepStages key={day} day={day} updated={d.updated} />
             )}
-            {page === 2 && (
-              <Running items={items} day={day} loads={d.loads?.[day]} />
+            {detail && <WorkoutPage ask={d.assistant?ask:undefined} refresh={refresh} recap={d.recaps?.[route.selected]} key={route.selected} workout={d.workouts.find(w=>w.start===route.selected)} updated={d.updated}/>}
+            {!detail && page === 2 && (
+              <Running daily={d.daily} key={route.sport+day} route={route} navigate={navigate} items={items} day={day} loads={d.loads?.[day]} />
             )}
             {(page === 0 || page === 1) && d.insights && (
               <Insights v={d.insights} day={day} />
             )}
-            {(page === 0 || page === 2) && (
+            {!detail && (page === 0 || page === 2) && (
               <Workouts
-                key={page}
+                recaps={d.recaps} key={page+route.sport}
                 route={route} navigate={navigate}
                 items={items}
                 mini={page === 0}
                 more={() => go(2)}
               />
             )}
-            <Assistant panel={panel} setPanel={panel=>navigate({panel})} visible={page===3} {...{ d, day, draft, edit }} />
+            <Assistant panel={panel} setPanel={panel=>navigate({panel})} visible={page===3} {...{ d, day, draft, edit, dateControl, refreshControl, today }} />
             {page === 4 && (
               <>
                 <Center units={Object.keys(d.units)} refresh={refresh} />
@@ -988,10 +1130,11 @@ function App() {
                     <LockKeyhole /> 连接与隐私
                   </h2>
                   <p>
-                    {d.mtls
+                    {d.tokenLogin?"登录令牌已验证 · 本设备保持登录 30 天":d.mtls
                       ? "双向 TLS · 已通过客户端证书认证"
                       : "HTTP · 未启用身份认证，请仅在受信任的网络中使用。"}
                   </p>
+                  {d.tokenLogin&&<button className="signout" onClick={logout}>退出此设备</button>}
                   <h2>
                     <Database /> 健康资料库
                   </h2>
@@ -1010,7 +1153,7 @@ function App() {
                   </h2>
                   <p>
                     {d.assistant ? "服务端已配置密钥" : "未配置服务端密钥"} ·
-                    仅在提问时调用。对话及计算结果保存在服务器，同一资料库共用一条对话。
+                    对话及计算结果保存在服务器。监控修复和已开启的自动研究也可能调用助理。
                   </p>
                 </section>
               </>
@@ -1089,40 +1232,137 @@ function SleepStages({ day, updated }: { day: string; updated: number }) {
     </section>
   );
 }
+const median=(values:number[])=>{
+  const a=[...values].sort((x,y)=>x-y),half=Math.floor(a.length/2);
+  return a.length?(a[half]+a[a.length-1-half])/2:undefined;
+};
+const paceLabel=(s:number)=>Math.floor(Math.round(s)/60)+"′"+String(Math.round(s)%60).padStart(2,"0")+"″";
+function RunReview({runs,daily,day,open}:{runs:Workout[];daily:Data["daily"];day:string;open:(w:Workout)=>void}){
+  const last=runs[0], date=dateOf(last);
+  const pace=(w:Workout)=>w.minutes*60/w.km!;
+  const window=(to:string)=>runs.filter(w=>dateOf(w)>=add(to,-27)&&dateOf(w)<=to);
+  const current=window(day), previous=window(add(day,-28));
+  const volume=(ws:Workout[])=>ws.reduce((v,w)=>v+(w.km||0),0);
+  const delta=volume(current)-volume(previous);
+  const matches=runs.slice(1).filter(w=>w.source===last.source && sportName(w)===sportName(last) &&
+    w.start!==last.start && dateOf(w)>=add(date,-90) && last.bpm && w.bpm && Math.abs(w.bpm-last.bpm)<=5 &&
+    last.km && w.km && Math.abs(w.km/last.km-1)<=.25 && w.minutes>0);
+  const baseline=matches.length>=3?median(matches.map(pace)):undefined;
+  const diff=baseline&&last.minutes>0?Math.round(pace(last)-baseline):null;
+  const entries=(name:string,end:string,n:number)=>days(end,n).map(d=>daily[d]?.[name]).filter(v=>v>0);
+  const signals=[["睡眠","小时",Moon],["静息心率","次/分",HeartPulse],["HRV","ms",Activity]] as const;
+  const measures=signals.map(([name,unit,Icon])=>{
+    const a=entries(name,day,7),b=entries(name,add(day,-7),28);
+    const ref=b.length>=14?median(b):undefined,now=a.length>=4?median(a):undefined;
+    const change=now!=null&&ref!=null?Number((now-ref).toFixed(1)):null;
+    return {name,unit,Icon,now,change,a,b};
+  });
+  const [sleep,rest,hrv]=measures.map(m=>m.change);
+  const limited=measures.some(m=>m.change===null);
+  const tip=!current.length?"所选日期前 28 天没有跑步记录。先确认同步是否完整。":
+    limited?"恢复数据不足。下次跑步记录完整心率，观察相同路线上轻松跑的配速。":
+    sleep!<0 && rest!>0 && hrv!<0?"近一周睡眠和 HRV 下降，静息心率上升。结合体感判断，疲惫时可安排休息。":
+    diff!=null && diff>0?"最近一次在相近心率下配速较慢。下次选相似路线，保持轻松的谈话节奏，比较后半程。":
+    "下次在相近路线轻松跑，记录能否持续交谈。观察多次相近心率下的配速变化。";
+  return <div className="run-review">
+    <div className="run-focus">
+      <div className="row"><span><Trend/>相近心率下的配速</span>
+        <button onClick={()=>open(last)}>查看这次跑步 <ChevronRight/></button></div>
+      <div className="run-pace">{last.km && last.minutes>0?paceLabel(pace(last)):"—"} <small>/km</small>
+        {baseline && last.km && <span title="可比跑步按时间排序，越高越快"><Spark values={[...matches].reverse().concat(last).map(w=>-pace(w))}/></span>}
+      </div>
+      <div>{date} · {sportName(last)}{last.km?" · "+last.km.toFixed(2)+" km":""}{last.bpm?" · "+num(last.bpm)+" bpm":""}</div>
+      {diff!=null && baseline ? <>
+        <strong>{diff===0?"与历史中位数持平": "每公里"+(diff<0?"快 ":"慢 ")+Math.abs(diff)+" 秒"}</strong>
+        <div>此前 {matches.length} 次中位数 {paceLabel(baseline)}/km · 越高越快</div>
+      </>:<strong>{last.km&&last.bpm?"仅有 "+matches.length+" 次可比记录，至少需要 3 次":"本次缺少距离或心率，暂不比较"}</strong>}
+      <details><summary>如何选取对比记录</summary>回看本次之前 90 天，同来源、同跑步类型，平均心率相差不超过 5 bpm，距离相差不超过 25%。坡度、天气和停顿也会影响配速，单次差异不能证明能力变化。</details>
+    </div>
+    <div className="recovery-context">
+      <div className="row"><strong><RouteLine/>近 28 天跑量</strong><small>{previous.length?"较前 28 天 "+(delta>0?"+":"")+num(delta)+" km":"前 28 天暂无记录"}</small></div>
+      <div className="run-total">{num(volume(current))} <small>km　·　{current.length} 次</small></div>
+      <div className="row"><strong><Timer/>恢复趋势</strong><small>近 7 天与此前 28 天中位数</small></div>
+      <div className="run-signals">{measures.map(({Icon,name,unit,now,change,a,b})=>
+        <div key={name} title={"近 7 天记录 "+a.length+" 天，此前 28 天记录 "+b.length+" 天"}>
+          <span><Icon/>{name}</span><b>{num(now)} <small>{unit}</small></b>
+          <small>{now==null?"仅 "+a.length+"/7 天":change==null?"基线不足":change===0?"持平":(change>0?"↑ ":"↓ ")+num(Math.abs(change))+" "+unit}</small>
+        </div>)}</div>
+      <p>{tip}</p>
+    </div>
+  </div>;
+}
+
 function Running({
-  items,
+  route,navigate,items,daily,
   day,
   loads,
 }: {
   items: Workout[];
   day: string;
+  daily: Data["daily"];
   loads?: Row;
+  route: Route; navigate:(patch:Partial<Route>)=>void;
 }) {
-  const runs = items.filter((w) => w.sport.includes("跑") && w.km && w.km > 0);
+  const {sport}=route;
+  const runs = items.filter(w => matchesSport(w,sport));
+  const running = sport==="全部" ? runs.filter(w=>w.sport.includes("跑")) : runs;
+  const list = running.length ? running : runs;
+  const recent = list.slice(0,12).reverse();
+  const isRun = !!recent.length && recent.every(w=>w.sport.includes("跑"));
+  const distance = list.some(w=>w.km && w.km>0);
+  const SportIcon = isRun ? (sport==="全部"||sport==="跑步"?Runner:sportIcon(recent[0])) : recent.length?sportIcon(recent[0]):Activity;
+  const label = sport==="全部" ? (isRun?"跑步":"训练") : sport;
+
   const weeks = Array.from({ length: 8 }, (_, i) => {
     const end = add(day, (i - 7) * 7),
       start = add(end, -6);
-    const list = runs.filter((w) => dateOf(w) >= start && dateOf(w) <= end);
-    const km = list.reduce((a, w) => a + w.km!, 0),
-      time = list.reduce((a, w) => a + w.minutes, 0);
-    return { start, end, km, time, count: list.length };
+    const week = list.filter((w) => dateOf(w) >= start && dateOf(w) <= end);
+    const km = week.reduce((a, w) => a + (w.km||0), 0),
+      time = week.reduce((a, w) => a + w.minutes, 0);
+    return { start, end, km, time, count: week.length, amount:distance?km:time };
   });
-  const peak = Math.max(...weeks.map((x) => x.km), 1),
+  const peak = Math.max(...weeks.map((x) => x.amount), 1),
     latest = weeks[7];
-  if (!runs.length && !loads) return null;
+
   return (
     <section>
       <div className="row">
         <h2>
-          <Footprints />
-          跑量趋势
+          <SportIcon />
+          {label}分析
         </h2>
+          <select
+            aria-label="运动类型"
+            value={sport}
+            onChange={(e) => {
+              navigate({sport:e.target.value,selected:""});
+
+            }}
+          >
+            {["全部", ...new Set(items.flatMap(w=>w.sport==="跑步"?[w.sport,sportName(w)]:[sportName(w)]))].map((k) => (
+              <option key={k}>{k}</option>
+            ))}
+          </select>
+      </div>
+      {isRun && <RunReview runs={list} daily={daily} day={day} open={w=>navigate({selected:w.start})}/>}
+      {recent.length ? <TrainingPlot title={"最近 "+recent.length+" 次"+label}
+        labels={recent.map(w=>dateOf(w)+" · "+num(w.minutes)+" 分钟")}
+        open={i=>navigate({selected:recent[i].start})}
+        series={[
+          {name:"配速",unit:"/km",pace:true,values:recent.map(w=>isRun && w.km ? w.minutes*60/w.km : undefined)},
+          {name:"距离",unit:"km",values:recent.map(w=>w.km)},
+          {name:"心率",unit:"bpm",values:recent.map(w=>w.bpm)},
+          {name:"时长",unit:"分钟",values:recent.map(w=>w.minutes)},
+          {name:"能量",unit:"kcal",values:recent.map(w=>w.kcal)},
+        ]}/> : <p>截至所选日期暂无训练记录</p>}
+      <div className="row">
+        <strong>{distance?"距离（km）":"时长（分钟）"}</strong>
         <small>近 8 周 · 每 7 天</small>
       </div>
       <div className="extras">
-        <b>近 7 天　{num(latest.km)} km</b>
+        <b>近 7 天　{num(latest.amount)} {distance?"km":"分钟"}</b>
         <span>
-          {latest.count} 次 · {num(latest.time)} 分钟
+          {latest.count} 次 {distance && " · "+num(latest.time)+" 分钟"}
         </span>
         {Object.entries(loads || {}).map(([k, v]) => (
           <span key={k}>
@@ -1145,10 +1385,10 @@ function Running({
               " 分钟"
             }
           >
-            <span>{num(w.km)}</span>
+            <span>{num(w.amount)}</span>
             <i
               style={{
-                height: (84 * w.km) / peak + 2,
+                height: (84 * w.amount) / peak,
                 background: i === 7 ? "var(--green)" : undefined,
               }}
             />

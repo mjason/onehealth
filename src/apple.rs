@@ -194,6 +194,16 @@ impl Builder {
                 return;
             };
             let Some(d) = s.get(..10) else { return };
+            if label == "HeartRate"
+                && n > 0.
+                && let Some(t) = date(s)
+            {
+                self.h
+                    .pulse
+                    .entry(day(t))
+                    .or_default()
+                    .insert(t.timestamp_millis(), n);
+            }
             if name == "HRV"
                 && n > 0.
                 && let Some(t) = date(s)
@@ -334,6 +344,9 @@ impl Builder {
             }
         }
         self.h
+    }
+    pub(super) fn index(&self, root: &Path) -> Result<()> {
+        index_pulse(root, &self.h.pulse)
     }
     pub(super) fn apply(mut self, h: &mut History) {
         let latest = std::mem::take(&mut self.latest);
@@ -518,6 +531,7 @@ fn parse(input: impl Read, size: u64, status: &Path, tcx: bool) -> Result<Histor
                                     _ => "其他",
                                 };
                                 let w = Workout {
+                                    coros_kind: None,
                                     start: a,
                                     sport: name.into(),
                                     source: "Apple 健康".into(),
@@ -590,6 +604,7 @@ fn parse(input: impl Read, size: u64, status: &Path, tcx: bool) -> Result<Histor
                         ("Activity", _) => {
                             ensure!(sec > 0.);
                             b.h.workouts.push(Workout {
+                                coros_kind: None,
                                 start: start.ok_or(anyhow::anyhow!("tcx"))?,
                                 sport: sport.into(),
                                 source: "COROS TCX".into(),

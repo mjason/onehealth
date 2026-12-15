@@ -1,6 +1,14 @@
+import {Track} from "./Track.js";
 import { useState, useEffect, useRef } from "./react.js";
 import { Download, Upload, Watch, Network, Footprints } from "./icons.js";
-type Scope = { days: number; metrics: string[]; workouts: boolean };
+const fineAccess = [
+  ["heartRate","Apple Watch 原始心率"],
+  ["sleep","睡眠阶段与时间"],
+  ["loads","高驰训练负荷"],
+  ["samples","训练分圈及逐点数据"],
+  ["gps","GPS 相对轨迹"],
+] as const;
+type Scope = Partial<Record<typeof fineAccess[number][0],boolean>> & { days: number; metrics: string[]; workouts: boolean };
 type Issue = {
   id: string;
   start?: number;
@@ -11,6 +19,8 @@ type Issue = {
 };
 type Status = {
   paired: boolean;
+  applePhase?: "scan" | "claimed" | "expired";
+  appleEvent?: string;
   local: boolean;
   address: string;
   daily: string;
@@ -43,6 +53,36 @@ const reason: Record<string, string> = {
   empty: "未返回数据",
 };
 const empty: Scope = { days: 30, metrics: [], workouts: false };
+type Feedback = { text:string; error:boolean };
+const completed:Record<string,string>={
+  rebuild:"健康指标已重新计算",pair:"上传令牌已生成",revoke:"已撤销 iPhone 配对",
+  "login-finish":"已连接高驰",pause:"已归档该记录",restore:"已恢复重试",
+  scope:"已保存共享范围",auto:"已开启高驰自动同步"
+};
+const working:Record<string,string>={
+  sync:"正在同步高驰训练",history:"正在回填历史训练",archive:"正在补齐训练明细",
+  retry:"正在重试高驰查询",pause:"正在归档",restore:"正在恢复重试",
+  "login-start":"正在获取授权链接","login-finish":"正在验证高驰授权"
+};
+function Notice({message,close}:{message:Feedback;close:()=>void}){
+  const [paused,pause]=useState(false);
+  useEffect(()=>{
+    const dismiss=(e:KeyboardEvent)=>{if(e.key==="Escape")close()};
+    window.addEventListener("keydown",dismiss);
+    const timeout=message.error||paused?undefined:window.setTimeout(close,3000);
+    return ()=>{clearTimeout(timeout);window.removeEventListener("keydown",dismiss)};
+  },[message,paused]);
+  return <div className={"notice"+(message.error?" notice-error":"")}
+    onMouseEnter={()=>pause(true)} onMouseLeave={()=>pause(false)}
+    onFocus={()=>pause(true)} onBlur={()=>pause(false)}>
+    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="9" fill="currentColor"/>
+      <path d={message.error?"M10 5.5v5M10 14v.1":"m5.8 10 2.8 2.8 5.6-5.6"} fill="none" stroke="#173633" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"/>
+    </svg>
+    <span role={message.error?"alert":"status"}>{message.text}</span>
+    <button onClick={close} aria-label="关闭提示"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg></button>
+  </div>
+}
 export function Center({
   units,
   refresh,
@@ -57,7 +97,8 @@ export function Center({
     [left,setLeft]=useState(0),
     [key, show] = useState(""),
     [login, link] = useState(""),
-    [msg, say] = useState(""),
+    [msg, say] = useState<Feedback|null>(null),
+    [offline,setOffline]=useState(false),
     [task, wait] = useState(""),
     [percent, progress] = useState(0);
   useEffect(() => {
@@ -70,13 +111,15 @@ export function Center({
         if (!res.ok) throw Error();
         const data: Status = await res.json();
         if (closed) return;
+        setOffline(false);
         set(data);
+        if(data.applePhase!=="scan")setQr(null);
         if (first) {
           edit(data.scope || empty);
           first = false;
         }
       } catch {
-        if (!closed) say("无法连接数据服务");
+        if (!closed) setOffline(true);
       }
       if (!closed) timer = window.setTimeout(poll, task ? 850 : 4000);
     }
@@ -104,7 +147,7 @@ export function Center({
     )
       return;
     wait(name);
-    say("");
+    say(null);
     try {
       const res = await fetch("/api/control/" + name, {
         method: "POST",
@@ -120,10 +163,12 @@ export function Center({
       if (name === "revoke") show("");
       if (v.url && name!=="qr") link(v.url);
       if (name === "login-finish") link("");
-      say("已完成");
+      const text=name==="auto"&&!(data as {enabled:boolean}).enabled?"已关闭高驰自动同步":
+        name==="scope"&&data===null?"已停止 MCP 数据共享":completed[name];
+      if(text)say({text,error:false});
       await refresh();
     } catch (e) {
-      say(String(e));
+      say({text:e instanceof Error?e.message:"操作失败，请稍后重试",error:true});
     } finally {
       wait("");
     }
@@ -131,42 +176,33 @@ export function Center({
   function upload(file: File) {
     const ext = file.name.split(".").pop()?.toLowerCase();
     if (!ext || !["zip", "xml", "tcx", "json"].includes(ext)) {
-      say("请选择 ZIP、XML、JSON 或 TCX 文件");
+      say({text:"请选择 ZIP、XML、JSON 或 TCX 文件",error:true});
       return;
     }
     const xhr = new XMLHttpRequest();
     progress(0);
     wait("upload");
-    say("");
+    say(null);
     xhr.open("POST", "/api/import/" + ext);
     xhr.setRequestHeader("X-OneHealth", "1");
     xhr.upload.onprogress = (e) =>
-      progress(Math.round((100 * e.loaded) / e.total));
+      e.lengthComputable && progress(Math.round((100 * e.loaded) / e.total));
     xhr.onloadend = () => {
       wait("");
       if (xhr.status === 200) {
-        say("导入完成，重复文件已自动跳过");
+        say({text:"导入完成，已跳过重复文件",error:false});
         refresh();
-      } else say(errors[xhr.status] || "导入未完成，请检查文件及服务状态");
+      } else say({text:errors[xhr.status] || "导入未完成，请检查文件及服务状态",error:true});
     };
     xhr.send(file);
   }
-  if (!s) return <p>{msg || "读取同步状态…"}</p>;
+  if (!s) return <p>{offline?"连接中断，正在重试…":"读取同步状态…"}</p>;
   const p = s.progress,
     locked = !!task || s.busy;
   return (
     <>
-      {(task || msg || s.busy) && (
-        <div className="notice" role="status">
-          {task === "upload" && percent < 100
-            ? "上传中 " + percent + "%"
-            : s.busy
-              ? s.stage || "正在处理"
-              : task
-                ? "正在处理…"
-                : msg}
-        </div>
-      )}
+      {msg&&<Notice message={msg} close={()=>say(null)}/>}
+      {offline&&<p role="status">连接中断，正在重试…</p>}
       <div className="hub">
         <section>
           <h2>
@@ -190,8 +226,11 @@ export function Center({
               }}
             />
           </label>
-          {task === "upload" && (
-            <progress max="100" value={percent < 100 ? percent : undefined} />
+          {(task==="upload"||task==="rebuild"||(!task&&s.busy&&!s.syncing))&&(
+            <div className="import-progress" role="status">
+              <span>{task==="upload"&&percent<100?"正在上传 · "+percent+"%":task==="rebuild"?"正在重新计算指标":s.busy&&s.stage?s.stage:"正在处理健康数据"}</span>
+              <progress aria-label="导入进度" max="100" value={task==="upload"&&percent<100?percent:undefined}/>
+            </div>
           )}
           <p>
             iPhone 健康 → 头像 → 导出所有健康数据。ZIP
@@ -216,6 +255,10 @@ export function Center({
                 ? "已完成"
                 : s.history}
           </p>
+          <div className="sync-guide" role="status">
+            <strong>{s.applePhase==="scan"?"等待扫码领取":s.applePhase==="claimed"?"已领取 · 请在 15 分钟内运行指令":s.applePhase==="expired"?"本次配对已过期，请重新扫码":s.paired?"上传令牌已启用":"尚未配对"}</strong>
+            {s.appleEvent?<span>{s.appleEvent}</span>:s.applePhase==="claimed"?<span>还没收到连接请求。确认已粘贴整段配置，解锁运行 OneHealth Web，并允许访问服务器。</span>:null}
+          </div>
           {s.local?<p>扫码配对需要手机可访问的上传地址。请设置 OH_BIND 为服务器的 VPN 地址，或单独配置 OH_UPLOAD_BIND / OH_UPLOAD_URL。</p>:<>
             <div><button className="pick scan" disabled={locked} onClick={()=>act("qr")}>
               <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 9v3h3v3M15 9v2M9 15h2"/></svg>
@@ -229,6 +272,12 @@ export function Center({
             </div>}
             <small>{s.address}</small>
           </>}
+          <div className="sync-guide">
+            <strong>每日自动同步 · 在 iPhone 设置</strong>
+            <div className="sync-times">{["08:00","12:00","18:00","23:00"].map(t=><b key={t}>{t}</b>)}</div>
+            <span>首次上传成功后，在「快捷指令 → 自动化 → ＋ → 特定时间」选择每天、立即运行，选取 OneHealth Web。建议按上面四个时间分别创建。</span>
+            <span>服务器无法替你创建或查看个人自动化。若漏传，请解锁后运行一次，并确认手机能访问此服务器。</span>
+          </div>
           <details><summary>手动安装与令牌管理</summary>
             <div className="extras">
             <a className="pick" href="/OneHealth.shortcut" download><Download/>下载指令</a>
@@ -239,15 +288,14 @@ export function Center({
               <button onClick={()=>show("")}>隐藏</button></div>}
           </details>
           <details>
-            <summary>安装、授权与定时同步</summary>
+            <summary>安装、授权与增量回填</summary>
             <p>
               在 iPhone 打开下载的指令，按提示粘贴整段配置。未出现提示时编辑第一个文本。只在可信加密网络或
               HTTPS 上使用，不要分享已填令牌的指令。
             </p>
             <p>
               解锁后运行一次并授权。若提示健康项目过多，在设置 → App → 快捷指令
-              → 高级中允许共享大量数据。确认上方时间更新后，将原自动化改为运行
-              OneHealth Web，可设 08、12、18、23 点立即运行。
+              → 高级中允许共享大量数据。已有自动化请确认运行的是新版 OneHealth Web。
             </p>
             <p>
               每天首次回看 48 小时，当天再次运行重叠 30 分钟。每次另回填 15
@@ -297,7 +345,7 @@ export function Center({
               </button>
             </div>
           )}
-          <p>{s.syncing ? "同步中…" : s.coros}</p>
+          {(working[task]||s.syncing||s.coros)&&<p role="status">{working[task]?working[task]+"…":s.syncing?"正在同步高驰训练…":s.coros}</p>}
           {p && (
             <>
               <progress max={p.total || 1} value={p.done} />
@@ -350,7 +398,7 @@ export function Center({
                 " 天 · " +
                 s.scope.metrics.length +
                 " 项指标" +
-                (s.scope.workouts ? "及训练" : "")
+                (s.scope.workouts ? "及训练" : "") + fineAccess.filter(([k])=>s.scope?.[k]).map(([,label])=>" · "+label).join("")
               : "未共享"}
             <br />
             {s.mcpIp
@@ -372,10 +420,20 @@ export function Center({
             <input
               type="checkbox"
               checked={scope.workouts}
-              onChange={(e) => edit({ ...scope, workouts: e.target.checked })}
+              onChange={(e) => edit({ ...scope, workouts: e.target.checked, ...(!e.target.checked?{samples:false,gps:false}:{}) })}
             />
             训练摘要
           </label>
+          <fieldset className="detail-access">
+            <legend>明细授权</legend>
+            {fineAccess.map(([key,title])=><label key={key}>
+              <input type="checkbox" checked={!!scope[key]}
+                disabled={key==="samples"?!scope.workouts:key==="gps"?!scope.samples:false}
+                onChange={e=>edit({...scope,[key]:e.target.checked,...(key==="samples"&&!e.target.checked?{gps:false}:{})})}/>
+              {title}
+            </label>)}
+            <small>开启训练摘要后可共享分圈及已缓存的 FIT 数据。轨迹需额外勾选，形状可能暴露运动地点。</small>
+          </fieldset>
           <details>
             <summary>选择指标（{scope.metrics.length}）</summary>
             <div className="catalog">
@@ -405,11 +463,11 @@ export function Center({
                 !Number.isInteger(scope.days) ||
                 scope.days < 1 ||
                 scope.days > 366 ||
-                (!scope.metrics.length && !scope.workouts)
+                (!scope.metrics.length && !scope.workouts && !fineAccess.some(([k])=>scope[k]))
               }
               onClick={() => act("scope", scope)}
             >
-              保存共享范围
+              {task==="scope"?"正在更新共享范围…":"保存共享范围"}
             </button>
             {s.scope && (
               <button disabled={locked} onClick={() => act("scope", null)}>
@@ -422,55 +480,145 @@ export function Center({
     </>
   );
 }
+type Series = { name: string; unit: string; values: (number | undefined)[]; pace?: boolean };
+export function TrainingPlot({ labels, series, title, open }: {
+  labels: string[]; series: Series[]; title: string; open?: (index: number) => void;
+}) {
+  const [metric, choose] = useState("");
+  const [cursor, focus] = useState<number>();
+  const options = series.filter(s => s.values.some(n => n && n > 0));
+  const current = options.find(s => s.name === metric) || options[0];
+  if (!current) return null;
+  const { values, unit, pace, name } = current;
+  const valid = values.filter((n): n is number => n != null && n > 0);
+  const peak = Math.max(...valid);
+  const fastest = Math.min(...valid);
+  const format = (n?: number) => !n || n <= 0 ? "—" : pace
+    ? Math.floor(Math.round(n) / 60) + "′" + String(Math.round(n) % 60).padStart(2,"0") + "″"
+    : n.toLocaleString("zh-CN",{maximumFractionDigits:unit==="km"?2:1});
+  const selected = cursor != null && cursor < labels.length ? cursor : values.findLastIndex(n => n && n > 0);
+  const color = unit==="bpm" ? "#c5524b" : pace ? "#4266c5" : "var(--green)";
+  return <div className="training-plot">
+    <div className="row">
+      <strong>{title}</strong>
+      <div className="seg">{options.map(s =>
+        <button key={s.name} aria-pressed={name===s.name} className={name===s.name?"on":""}
+          onClick={()=>{choose(s.name);focus(undefined)}}>{s.name}</button>)}</div>
+    </div>
+    <div className="row plot-readout">
+      <span>{labels[selected]}　<b style={{color}}>{format(values[selected])} {values[selected] ? unit : ""}</b></span>
+      {open && <button className="link" onClick={()=>open(selected)}>查看训练 ›</button>}
+    </div>
+    <div className="plot-scroll">
+      <div className="plot-bars" style={{minWidth:open?0:labels.length*44}}>
+        {values.map((n,i)=>{
+          const label=labels[i];
+          const height=n && n>0 ? 100*(pace?fastest/n:n/peak) : 0;
+          const show=!open || i===0 || i===labels.length-1 || (i%3===0 && i<labels.length-2);
+          return <button key={i} type="button" aria-label={label+" "+name+" "+format(n)+" "+unit}
+            aria-pressed={selected===i} onFocus={()=>focus(i)} onClick={()=>focus(i)}
+            onPointerEnter={e=>{if(e.pointerType==="mouse")focus(i)}}>
+            <span><i style={{height:height+"%",background:color}}/></span>
+            <small>{show?(open?label.slice(5,10).replace("-","/"):i+1):" "}</small>
+          </button>
+        })}
+      </div>
+    </div>
+    <small>{pace?"柱高按速度绘制，越高越快":"柱高表示"+name+"（"+unit+"）"}{valid.length<values.length?" · 空缺为未记录":""}</small>
+  </div>;
+}
 type Lap = {
+  groundTime?: number;
   distance: number;
   time: number;
   avgHr?: number;
   avgPower?: number;
   avgCadence?: number;
 };
-type Extra = { details?: Record<string, number | string>; laps: Lap[] };
-export function TrainingDetail({ start }: { start: string }) {
-  const [extra, set] = useState<Extra>();
+type Exercise={exercise:string;seconds:number;sets:number;reps:number;bpm:number;max:number};
+type Extra = { exercises?:Exercise[]; details?: Record<string, number | string>; laps: Lap[] };
+type FitTrack = {exercises?:Exercise[];points:[number,...Array<number|null>][]; laps:Lap[]};
+export function TrainingDetail({ start, source, updated, kind, sport, refresh }: { refresh:()=>void; start: string; source: string; updated: number; kind?:number; sport:string }) {
+  const [extra, set] = useState<Extra | null>();
+  const [failed, fail] = useState(false);
+  const [track, show]=useState<FitTrack>();
+  const [attempt,retry]=useState(0);
+  const [error,report]=useState("");
+  const run=sport.includes("跑"), cycle=sport.includes("骑");
+  useEffect(()=>{
+    if(kind==null)return;
+    const controller=new AbortController();
+    report("");
+    fetch("/api/training/track",{method:"POST",headers:{...headers,"Content-Type":"application/json"},
+        body:JSON.stringify({start}),signal:controller.signal})
+      .then(r=>{
+        if(!r.ok)throw Error(r.status===409?"高驰正在同步，稍后可重试。":r.status===422?"这次训练的 FIT 文件无法解析。":"暂时无法下载 FIT 文件，请检查高驰登录状态和下载额度。");
+        return r.json();
+      }).then(v=>{if(!controller.signal.aborted){show(v);if(v.recapUpdated)refresh()}})
+      .catch(e=>{if(!controller.signal.aborted)report(e.message)});
+    return ()=>controller.abort();
+  },[start,kind,attempt]);
   useEffect(() => {
     let live = true;
+    fail(false);
     fetch("/api/training", { headers })
-      .then((r) => r.json())
-      .then((v) => {
-        if (live) set(v?.[start]);
+      .then(r => { if (!r.ok) throw Error(); return r.json(); })
+      .then(v => {
+        if (live) set(v[start] ?? v[new Date(start).toISOString().replace(/\.\d+Z$/, "Z")] ?? null);
       })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [start]);
-  if (!extra) return null;
+      .catch(() => { if (live) fail(true); });
+    return () => { live = false; };
+  }, [start, updated]);
+  const waiting=kind!=null && !track && !error;
+  const missing = failed ? <p role="alert">分圈加载失败，请刷新重试。</p> : waiting || extra===undefined ? null :
+    <p>{source.includes("高驰") ? "暂无距离分圈，可在数据中心的「高驰训练」中补齐明细。" : "这次训练仅有汇总记录，未导入分圈数据。"}</p>;
   const labels: Record<string, string> = {
     load: "训练负荷",
     aerobic: "有氧效果",
     anaerobic: "无氧效果",
     ascent: "爬升 m",
-    cadence: "步频 spm",
+    descent: "下降 m",
+    ratio: "垂直比 %",
+    focus: "训练重点",
+    cadence: cycle?"踏频 rpm":"步频 spm",
     power: "功率 W",
     stride: "步幅 m",
     contact: "触地 ms",
     oscillation: "垂直振幅 cm",
     bestKm: "最快公里",
   };
-  const rows = extra.laps
+  const focus:Record<string,string>={Recovery:"恢复",Base:"基础耐力",Tempo:"节奏",Threshold:"阈值",Speed:"速度",Endurance:"耐力",Anaerobic:"无氧",Aerobic:"有氧"};
+  const exercises=extra?.exercises?.length?extra.exercises:track?.exercises;
+  const rows = (extra?.laps?.length ? extra.laps : track?.laps || [])
     .filter((l) => l.distance > 0 && l.time > 0)
     .map((l) => ({ ...l, pace: Math.round((l.time * 100000) / l.distance) }));
   const best = Math.min(...rows.map((l) => l.pace));
   return (
     <>
-      <div className="extras">
-        {Object.entries(extra.details || {}).map(([k, v]) => (
-          <span key={k}>
-            {labels[k] || k} <b>{v}</b>
-          </span>
-        ))}
-      </div>
-      {!!rows.length && (
+      {track && <Track points={track.points} run={run} cycle={cycle}/>}
+      {waiting && <p role="status">正在从高驰读取本次训练的 FIT 数据…</p>}
+      {error && <div className="row"><p role="alert">{error}</p><button className="link" onClick={()=>retry(attempt+1)}>重试</button></div>}
+      {extra?.details && Object.keys(extra.details).length>0 && <dl className="training-facts">
+        {Object.entries(extra.details).map(([k,v]) => {
+          const [label,unit]= (labels[k]||k).split(" ");
+          return <div key={k}><dt>{label}</dt><dd>{k==="focus"?focus[v]||v:v} <small>{unit}</small></dd></div>
+        })}
+      </dl>}
+      {exercises?.length ? <div className="splits exercises">
+        <table><thead><tr>{["动作","组数","次数","时长","平均心率","最高心率"].map(h=><th key={h}>{h}</th>)}</tr></thead>
+          <tbody>{exercises.map((e,i)=><tr key={i}><td>{e.exercise==="Whole Body"?"全身":e.exercise}</td>
+            <td>{e.sets||"—"}</td><td>{e.reps||"—"}</td><td>{e.seconds?Math.round(e.seconds)+" 秒":"—"}</td>
+            <td>{e.bpm||"—"}</td><td>{e.max||"—"}</td></tr>)}</tbody>
+        </table>
+      </div> : rows.length ? <TrainingPlot title="分圈对比" labels={rows.map((l,i)=> "第 "+(i+1)+" 圈 · "+(l.distance/100000).toFixed(2)+" km")}
+        series={[
+          cycle?{name:"速度",unit:"km/h",values:rows.map(l=>36*l.distance/1000/l.time)}:{name:"配速",unit:"/km",pace:true,values:rows.map(l=>l.pace)},
+          {name:"心率",unit:"bpm",values:rows.map(l=>l.avgHr)},
+          {name:cycle?"踏频":"步频",unit:cycle?"rpm":"spm",values:rows.map(l=>l.avgCadence)},
+          {name:"功率",unit:"W",values:rows.map(l=>l.avgPower)},
+          {name:"触地时间",unit:"ms",values:rows.map(l=>l.groundTime)},
+        ]}/> : missing}
+      {!exercises?.length && !!rows.length && (
         <div className="splits">
           <table>
             <thead>
@@ -478,9 +626,9 @@ export function TrainingDetail({ start }: { start: string }) {
                 {[
                   "分圈",
                   "距离 km",
-                  "配速 /km",
+                  cycle?"速度 km/h":"配速 /km",
                   "心率 bpm",
-                  "步频 spm",
+                  cycle?"踏频 rpm":"步频 spm",
                   "功率 W",
                 ].map((x) => (
                   <th key={x}>{x}</th>
@@ -500,8 +648,8 @@ export function TrainingDetail({ start }: { start: string }) {
                         "%, transparent 0)",
                     }}
                   >
-                    {Math.floor(l.pace / 60)}′
-                    {String(l.pace % 60).padStart(2, "0")}″
+                    {cycle?(0.036*l.distance/l.time).toFixed(1):<>{Math.floor(l.pace / 60)}′
+                    {String(l.pace % 60).padStart(2, "0")}″</>}
                   </td>
                   <td>{l.avgHr || "—"}</td>
                   <td>{l.avgCadence || "—"}</td>

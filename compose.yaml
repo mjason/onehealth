@@ -8,6 +8,7 @@ services:
       TZ: "${TZ:-Asia/Shanghai}"
       OH_UPLOAD_URL: "${OH_UPLOAD_URL:-http://127.0.0.1:8732/apple}"
       OH_WEB_HOST: "${OH_WEB_HOST:-}"
+      OH_WEB_TOKEN:
     ports:
       - "${ONEHEALTH_IP:-127.0.0.1}:8731:8731"
       - "${ONEHEALTH_IP:-127.0.0.1}:8732:8732"

@@ -7,6 +7,8 @@ use std::{collections::BTreeMap as Map, fs, io::Write, os::unix::fs::OpenOptions
 mod apple;
 #[path = "insights.rs"]
 mod insights;
+#[path = "recap.rs"]
+pub(crate) mod recap;
 type Row = Map<String, f64>;
 type Days = Map<String, Row>;
 pub fn round(x: f64) -> f64 {
@@ -56,6 +58,8 @@ struct Workout {
     kcal: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     date_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coros_kind: Option<u64>,
 }
 fn day(t: DateTime<Utc>) -> NaiveDate {
     t.with_timezone(&Local).date_naive()
@@ -87,6 +91,17 @@ fn merge(mut all: Vec<Workout>) -> Vec<Workout> {
                         || only && diff < 0.5 && day(a.start) == day(w.start))
                     && diff <= 1f64.max(a.minutes * 0.08))
         }) {
+            if w.coros_kind.is_some() && a.coros_kind.is_none() {
+                let mut primary = w;
+                primary.km = primary.km.or(a.km);
+                primary.bpm = primary.bpm.or(a.bpm);
+                primary.kcal = primary.kcal.or(a.kcal);
+                if primary.sport == "其他" {
+                    primary.sport = a.sport.clone();
+                }
+                *a = primary;
+                continue;
+            }
             if a.sport == "其他" {
                 a.sport = w.sport
             }
@@ -115,6 +130,8 @@ struct History {
     profile: Option<Value>,
     exported_at: Option<DateTime<Utc>>,
     hrv_series: Row,
+    #[serde(skip)]
+    pulse: Map<NaiveDate, Map<i64, f64>>,
     sleep_segments: Vec<Segment>,
     skipped: u64,
     count: u64,
@@ -144,6 +161,19 @@ impl History {
         self.skipped += n.skipped
     }
 }
+pub(crate) fn strength(payload: &Value) -> Value {
+    let Some(rows) = payload["lapGroups"].as_array().and_then(|groups| {
+        groups
+            .iter()
+            .filter_map(|g| g["laps"].as_array())
+            .find(|laps| laps.iter().any(|l| l["exerciseNameKey"].is_string()))
+    }) else {
+        return json!([]);
+    };
+    json!(rows.iter().filter(|l|l["exerciseNameKey"].is_string()).map(|l|json!({
+      "exercise":l["exerciseNameKey"],"sets":l["sets"],"reps":l["reps"],"seconds":l["time"],"bpm":l["avgHr"],"max":l["maxHr"]
+    })).collect::<Vec<_>>())
+}
 fn extra(dir: &Path, id: &str, w: &Workout) -> Value {
     let mut result = json!({"laps":[]});
     if let Ok(raw) = get(&dir.join(format!("details/{id}.json"))) {
@@ -159,7 +189,22 @@ fn extra(dir: &Path, id: &str, w: &Workout) -> Value {
                 "Training Load" => "load",
                 "Aerobic TE" => "aerobic",
                 "Anaerobic TE" => "anaerobic",
-                "Elevation Gain / Loss" => "ascent",
+                "Elevation Gain / Loss" => {
+                    if let Some(down) = v
+                        .split_once('/')
+                        .and_then(|(_, x)| x.split_whitespace().next())
+                        .and_then(|x| x.parse::<f64>().ok())
+                        .filter(|n| n.is_finite())
+                    {
+                        details["descent"] = json!(down.abs());
+                    }
+                    "ascent"
+                }
+                "Vertical Ratio" => "ratio",
+                "Training Focus" => {
+                    details["focus"] = json!(v.trim());
+                    continue;
+                }
                 "Average Cadence" => "cadence",
                 "Average Power" => "power",
                 "Average Stride Length" => "stride",
@@ -171,7 +216,7 @@ fn extra(dir: &Path, id: &str, w: &Workout) -> Value {
                 }
                 _ => continue,
             };
-            if let Ok(n) = token.parse::<f64>()
+            if let Ok(n) = token.trim_end_matches('%').parse::<f64>()
                 && n >= 0.
                 && n.is_finite()
             {
@@ -184,6 +229,10 @@ fn extra(dir: &Path, id: &str, w: &Workout) -> Value {
         && let Ok(payload) = serde_json::from_str::<Value>(raw["text"].as_str().unwrap_or(""))
         && let Some(groups) = payload["lapGroups"].as_array()
     {
+        if w.coros_kind == Some(402) {
+            result["exercises"] = strength(&payload);
+            return result;
+        }
         let mut candidates: Vec<_> = groups.iter().collect();
         candidates.sort_by_key(|g| match g["type"].as_i64() {
             Some(10) => 0,
@@ -241,6 +290,61 @@ fn extra(dir: &Path, id: &str, w: &Workout) -> Value {
     }
     result
 }
+fn index_pulse(root: &Path, samples: &Map<NaiveDate, Map<i64, f64>>) -> Result<()> {
+    let dir = root.join("heart-rate");
+    for (date, points) in samples {
+        let path = dir.join(format!("{date}.json"));
+        let mut rows: Map<i64, f64> = load(&path)?;
+        rows.extend(points);
+        save(&path, &rows)?;
+    }
+    Ok(())
+}
+pub fn heart_rate(root: &Path, date: NaiveDate) -> Result<Vec<Value>> {
+    let rows: Map<i64, f64> = load(&root.join(format!("heart-rate/{date}.json")))?;
+    Ok(rows
+        .into_iter()
+        .filter(|(ms, _)| {
+            DateTime::from_timestamp_millis(*ms).is_some_and(|t| day(t) == date && t <= Utc::now())
+        })
+        .map(|(ms, bpm)| json!([ms, bpm]))
+        .collect())
+}
+// Only replay successfully imported originals. Never replay their aggregate totals.
+pub fn backfill_pulse(root: &Path) -> Result<()> {
+    let dir = root.join("originals");
+    let marker = root.join("heart-rate/index-v1.ok");
+    if marker.exists() {
+        return Ok(());
+    }
+    let status = root.join("progress.txt");
+    if dir.exists() {
+        write(&status, "正在索引 Apple Watch 历史心率".as_bytes())?;
+        let mut paths = fs::read_dir(dir)?
+            .map(|e| e.map(|x| x.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for p in paths {
+            let Some(ext @ ("zip" | "xml" | "json")) = p.extension().and_then(|e| e.to_str())
+            else {
+                continue;
+            };
+            if !p.with_extension(format!("{ext}.ok")).exists() {
+                continue;
+            }
+            if ext == "json" {
+                let mut b = apple::Builder::default();
+                b.add_json(&p)?;
+                b.index(root)?;
+            } else {
+                let h = apple::xml(&p, &status)?;
+                index_pulse(root, &h.pulse)?;
+            }
+        }
+        write(&status, "历史心率索引已完成".as_bytes())?;
+    }
+    write(&marker, b"ok")
+}
 pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
     for name in ["apple", "imports", "coros", "summary"] {
         fs::create_dir_all(root.join(name))?
@@ -256,6 +360,7 @@ pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
                 let mut b = apple::Builder::default();
                 b.add_json(p)?;
                 ensure!(b.valid());
+                b.index(root)?;
                 write(
                     &root.join("apple").join(p.file_name().unwrap()),
                     &fs::read(p)?,
@@ -271,6 +376,7 @@ pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
             Some("xml" | "zip") => {
                 let mut n = apple::xml(p, &status)?;
                 ensure!(n.count > 0 || !n.workouts.is_empty());
+                index_pulse(root, &n.pulse)?;
                 if n.exported_at.is_some() && n.exported_at < h.exported_at {
                     std::mem::swap(&mut h, &mut n)
                 }
@@ -322,14 +428,15 @@ pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
             )
             .ok_or(anyhow::anyhow!("date"))?;
             v["start"] = json!(t);
-            let w: Workout = serde_json::from_value(v)?;
+            let mut w: Workout = serde_json::from_value(v)?;
             if let Some(id) = k
                 .strip_prefix("coros-")
                 .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
             {
+                w.coros_kind = db["ids"][id].as_u64();
                 let e = extra(&dir, id, &w);
-                if !e["details"].is_null() || e["laps"] != json!([]) {
-                    training[t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)] = e
+                if !e["details"].is_null() || e["laps"] != json!([]) || e["exercises"].is_array() {
+                    training[t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)] = e
                 }
             }
             workouts.push(w)
@@ -366,12 +473,13 @@ pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
     } else if report.exists() {
         fs::remove_file(report)?
     }
+    let recaps = recap::build(&dir, &db, &workouts, &h.daily, &training);
     save(&summary.join("sleep.json"), &sleep)?;
     save(&summary.join("training.json"), &training)?;
     save(&summary.join("loads.json"), &loads)?;
     save(
         &summary.join("overview.json"),
-        &json!({"daily":h.daily,"workouts":workouts,"units":units,"insights":insights}),
+        &json!({"daily":h.daily,"workouts":workouts,"units":units,"insights":insights,"recaps":recaps}),
     )?;
     write(
         &status,
@@ -396,6 +504,32 @@ mod tests {
     }
     fn temp() -> Temp {
         Temp(std::env::temp_dir().join(crate::service::random()))
+    }
+    #[test]
+    fn watch_pulse_ingest_and_backfill() -> Result<()> {
+        let temp = temp();
+        let root = &temp.0;
+        let file = root.join("originals/watch.xml");
+        let xml = r#"<HealthData><Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Apple Watch" unit="count/min" startDate="2025-01-01 06:00:00 +0000" endDate="2025-01-01 06:00:00 +0000" value="72"/><Record type="HKQuantityTypeIdentifierHeartRate" sourceName="iPhone" unit="count/min" startDate="2025-01-01 06:01:00 +0000" endDate="2025-01-01 06:01:00 +0000" value="91"/></HealthData>"#;
+        write(&file, xml.as_bytes())?;
+        write(&file.with_extension("xml.ok"), b"ok")?;
+        backfill_pulse(root)?;
+        let t = DateTime::parse_from_rfc3339("2025-01-01T06:00:00Z")?.to_utc();
+        let date = day(t);
+        assert_eq!(
+            heart_rate(root, date)?,
+            vec![json!([t.timestamp_millis(), 72.])]
+        );
+        let next = root.join("new.json");
+        save(
+            &next,
+            &json!({"schema":2,"batches":{"HeartRate":{"source":"Apple Watch\nApple Watch","start":"2025-01-01T06:00:00Z\n2025-01-01T06:01:00Z","end":"2025-01-01T06:00:00Z\n2025-01-01T06:01:00Z","value":"72\n75","unit":"count/min\ncount/min"}}}),
+        )?;
+        run(root, Some(&next))?;
+        run(root, Some(&next))?;
+        assert_eq!(heart_rate(root, date)?.len(), 2);
+        assert_eq!(heart_rate(root, date)?[1][1], 75.);
+        Ok(())
     }
     #[test]
     fn watch_only_and_duplicates() -> Result<()> {

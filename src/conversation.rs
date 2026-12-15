@@ -8,6 +8,7 @@ pub struct Question {
     question: String,
     selected: chrono::NaiveDate,
     revision: usize,
+    weather: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Exchange {
@@ -32,7 +33,7 @@ struct Thread {
 impl Thread {
     fn view(&self, pending: bool) -> Json<Value> {
         Json(
-            json!({"history":self.history,"memories":self.memories,"digest":self.digest,"covered":self.covered.saturating_sub(self.since),"pending":pending}),
+            json!({"today":chrono::Local::now().date_naive(),"history":self.history,"memories":self.memories,"digest":self.digest,"covered":self.covered.saturating_sub(self.since),"pending":pending}),
         )
     }
     fn forget(&mut self, needle: &str) -> String {
@@ -182,7 +183,15 @@ impl Thread {
             });
             messages.push(Turn {
                 role: "assistant".into(),
-                content: clip(&h.answer, 1100),
+                content: if let Some(c) = h.calculations.iter().find(|c| c["draft"].is_object()) {
+                    format!(
+                        "今日课表（状态 {}）{}",
+                        c["state"],
+                        clip(&c["draft"].to_string(), 1800)
+                    )
+                } else {
+                    clip(&h.answer, 1100)
+                },
             });
         }
         let content = if self.memories.is_empty() && self.digest.is_empty() {
@@ -256,7 +265,32 @@ pub async fn history(State(s): State<Shared>) -> Result<Json<Value>, Code> {
 }
 pub async fn send(
     State(s): State<Shared>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<Question>,
+) -> Result<Response, Code> {
+    if headers
+        .get("accept")
+        .is_some_and(|v| v == "application/x-ndjson")
+    {
+        let (tx, response) = stream::open();
+        tokio::spawn(async move {
+            let result = match respond(s, request, Some(tx.clone())).await {
+                Ok(data) => json!({"done":data.0}),
+                Err(code) => json!({"error":code.as_u16()}),
+            };
+            stream::emit(Some(&tx), result).await;
+        });
+        Ok(response)
+    } else {
+        respond(s, request, None)
+            .await
+            .map(IntoResponse::into_response)
+    }
+}
+async fn respond(
+    s: Shared,
+    request: Question,
+    feed: Option<stream::Feed>,
 ) -> Result<Json<Value>, Code> {
     if request.question.contains("sk-")
         || request.question.contains("密码是")
@@ -279,9 +313,24 @@ pub async fn send(
         } else {
             thread.compress(&s).await;
             let chat = thread.context(&request.question);
-            let (text, calls) = eval::complete(&s, chat, request.selected).await?;
+            let (text, calls) = eval::complete(
+                &s,
+                chat,
+                request.selected,
+                feed.as_ref(),
+                request.weather.as_deref(),
+            )
+            .await?;
             (text, calls, false)
         };
+        if calculations.iter().any(|c| c["draft"].is_object()) {
+            for prior in thread.history.iter_mut().flat_map(|h| &mut h.calculations) {
+                if prior["state"] == "draft" {
+                    prior["state"] = json!("superseded");
+                    prior["review"] = Value::Null;
+                }
+            }
+        }
         thread.history.push(Exchange {
             at: Utc::now(),
             question: request.question,
@@ -360,4 +409,143 @@ pub async fn notify(s: &Shared, note: &str) -> Result<(), Code> {
         local: true,
     });
     engine::save(&path, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorosRequest {
+    id: String,
+    action: String,
+    ticket: Option<String>,
+}
+impl Thread {
+    fn already_submitted(&self, date: chrono::NaiveDate) -> bool {
+        self.history.iter().flat_map(|h| &h.calculations).any(|v| {
+            v["draft"]["date"] == json!(date) && (v["state"] == "sent" || v["state"] == "unknown")
+        })
+    }
+    fn draft_mut(&mut self, id: &str) -> Result<&mut Value, Code> {
+        let c = self
+            .history
+            .iter_mut()
+            .flat_map(|h| h.calculations.iter_mut())
+            .find(|c| c["id"] == id && c["draft"].is_object())
+            .ok_or(Code::NOT_FOUND)?;
+        if c["state"] != "draft" {
+            return Err(Code::CONFLICT);
+        }
+        Ok(c)
+    }
+}
+fn ticket_hash(t: &str) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(t.as_bytes()))
+}
+pub async fn coros(
+    State(s): State<Shared>,
+    Json(r): Json<CorosRequest>,
+) -> Result<Json<Value>, Code> {
+    tokio::spawn(run_coros(s, r))
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+}
+async fn run_coros(s: Shared, r: CorosRequest) -> Result<Json<Value>, Code> {
+    let _permit = s.busy.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let file = s.svc.root.join("conversation.json");
+    let mut thread = load(&file).await?;
+    if r.action != "discard" && thread.already_submitted(chrono::Local::now().date_naive()) {
+        return Err(Code::CONFLICT);
+    }
+    let c = thread.draft_mut(&r.id)?;
+    if r.action == "discard" {
+        c["state"] = json!("discarded");
+        engine::save(&file, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+        return Ok(thread.view(false));
+    }
+    let confirm = r.action == "confirm";
+    if !confirm && r.action != "review" {
+        return Err(Code::BAD_REQUEST);
+    }
+    if confirm && !valid_ticket(c, r.ticket.as_deref(), Utc::now().timestamp()) {
+        return Err(Code::CONFLICT);
+    }
+    let plan = plan::prepare(&c["draft"], chrono::Local::now().date_naive())
+        .map_err(|_| Code::UNPROCESSABLE_ENTITY)?;
+    let _guard = s.svc.coros_lock.try_lock().map_err(|_| Code::LOCKED)?;
+    let g = gateway::Gateway::new()
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    let (hash, calendar) = plan.review(&g).await.map_err(|_| Code::BAD_GATEWAY)?;
+    let latest = eval::snapshot(&s.svc.root, plan.day)
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    if plan.day != chrono::Local::now().date_naive()
+        || c["signals"] != plan::fingerprint(&latest, plan.day)
+    {
+        return Err(Code::UNPROCESSABLE_ENTITY);
+    }
+    if !confirm {
+        let token = service::random();
+        c["review"] =
+            json!({"hash":hash,"ticket":ticket_hash(&token),"until":Utc::now().timestamp()+300});
+        engine::save(&file, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+        return Ok(Json(json!({"ticket":token,"calendar":calendar})));
+    }
+    if c["review"]["hash"] != hash || !valid_ticket(c, r.ticket.as_deref(), Utc::now().timestamp())
+    {
+        return Err(Code::CONFLICT);
+    }
+    // Commit before any external write. A lost reply must not trigger another creation.
+    c["state"] = json!("unknown");
+    c["review"] = Value::Null;
+    engine::save(&file, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+    let receipt = match g.call("createScheduledWorkout", &plan.args).await {
+        Ok(raw) => plan::receipt(&raw),
+        Err(_) => {
+            json!({"state":"unknown","message":"未收到明确的成功回执，请在高驰核对，勿重复提交。"})
+        }
+    };
+    let c = thread
+        .history
+        .iter_mut()
+        .flat_map(|h| &mut h.calculations)
+        .find(|v| v["id"] == r.id)
+        .ok_or(Code::NOT_FOUND)?;
+    c["state"] = receipt["state"].clone();
+    c["message"] = receipt["message"].clone();
+    engine::save(&file, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+    Ok(thread.view(false))
+}
+fn valid_ticket(c: &Value, ticket: Option<&str>, now: i64) -> bool {
+    ticket.is_some_and(|t| {
+        t.len() == 64
+            && c["review"]["ticket"] == ticket_hash(t)
+            && c["review"]["until"].as_i64().unwrap_or(0) > now
+    })
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+    #[test]
+    fn confirmation_and_replay() {
+        let ticket = service::random();
+        let mut c = json!({"id":"a","draft":{"date":"2026-01-12"},"state":"draft","review":{"ticket":ticket_hash(&ticket),"until":301}});
+        assert!(valid_ticket(&c, Some(&ticket), 300));
+        assert!(!valid_ticket(&c, Some(&ticket), 301));
+        assert!(!valid_ticket(&c, Some(&service::random()), 300));
+        assert!(!valid_ticket(&c, None, 300));
+        c["state"] = json!("unknown");
+        let mut thread = Thread::default();
+        thread.history.push(Exchange {
+            at: Utc::now(),
+            question: String::new(),
+            calculations: vec![c],
+            answer: String::new(),
+            local: false,
+        });
+        assert!(thread.draft_mut("a").is_err());
+        assert!(thread.already_submitted("2026-01-12".parse().unwrap()));
+        assert!(!thread.already_submitted("2026-01-13".parse().unwrap()));
+    }
 }

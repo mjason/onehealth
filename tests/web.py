@@ -12,7 +12,7 @@ def test():
         assert res.code==status,(path,res.code,status)
         return res.read()
     def upload(batch,key,kind='daily',stamp='2026-12-15 09:30:00',expected=200):
-        req=u.Request('http://127.0.0.1:18742/apple/'+kind,data=json.dumps(batch).encode(),headers={'Authorization':'Bearer '+key,'X-OH-Time':stamp,'Content-Type':'application/json'})
+        req=u.Request('http://127.0.0.1:18742/apple/'+kind,data=batch if isinstance(batch,bytes) else json.dumps(batch).encode(),headers={'Authorization':'Bearer '+key,'X-OH-Time':stamp,'Content-Type':'application/json'})
         try:res=u.urlopen(req)
         except u.HTTPError as e:res=e
         assert res.code==expected,(kind,res.code)
@@ -26,25 +26,39 @@ def test():
         return {'nonce':ticket['url'].split('#')[1]}
     old=qr()
     nonce=qr()
+    def status():return json.loads(request('/api/status'))
+    assert status()['applePhase']=='scan'
     request('/apple/install',old,status=410)
     request('/apple/install')
     assert request('/apple/OneHealth.shortcut')==Path('resources/OneHealth Web.shortcut').read_bytes()
     config=json.loads(request('/apple/install',nonce))['config']
+    assert status()['applePhase']=='claimed'
     request('/apple/install',nonce,status=410)
     assert request('/apple/daily',key=key)==b'new'
     address,newkey=config.split('|')
     assert address=='http://vpn.test:18742/apple'
     assert request('/apple/daily',key=newkey)==b'new'
+    assert status()['applePhase'] is None and '已连接' in status()['appleEvent']
     request('/apple/daily',key=key,status=401)
+    assert '令牌无效' in status()['appleEvent']
     key=newkey
     print('QR renewal, single claim, signed download and activation passed')
     batch={'schema':2,'batches':{'StepCount':{'source':'Apple Watch','start':'2026-12-15T08:00:00+08:00','end':'2026-12-15T08:05:00+08:00','value':'555','unit':'count'}}}
-    upload(batch,key)
+    upload(b'',key,expected=400)
+    assert "0 字节" in status()['appleEvent']
+    for invalid in ['',None,'not JSON','{}']:
+        upload({'onehealthPayload':invalid},key,expected=400)
+    assert request('/apple/daily',key=key)==b'new'
+    wrapped={'onehealthPayload':json.dumps(batch)}
+    upload(wrapped,key)
+    assert "日常数据已保存" in status()["appleEvent"]
     upload(batch,key)
     assert request('/apple/daily',key=key)==b'2026-12-15 09:30:00'
     upload({'schema':2,'batches':{}},key,stamp='2026-12-15 10:00:00',expected=422)
     assert request('/apple/daily',key=key)==b'2026-12-15 09:30:00'
-    upload(batch,key,'history','2026-11-30 09:30:00')
+    upload(wrapped,key,'history','2026-11-30 09:30:00')
+    originals=list(Path(tmp,'originals').glob('*.json'))
+    assert len(originals)==1 and json.loads(originals[0].read_bytes())==batch
     assert request('/apple/history',key=key)==b'2026-11-30 09:30:00'
     assert json.loads(request('/api/overview'))['daily']['2026-12-15']['步数']==555
     request('/api/control/revoke',{})

@@ -1,5 +1,9 @@
 use super::*;
-use axum::{body::Body, extract::Path, http::HeaderMap};
+use axum::{
+    body::{Body, HttpBody},
+    extract::Path,
+    http::HeaderMap,
+};
 use chrono::NaiveDateTime;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -27,8 +31,9 @@ pub struct Service {
 
     pub(crate) ingest: SocketAddr,
     pub(crate) ticket: Mutex<Option<pairing::Ticket>>,
-    writer: Mutex<()>,
-    coros_lock: Mutex<()>,
+    pub(crate) apple_event: Mutex<Option<String>>,
+    pub(crate) writer: Mutex<()>,
+    pub(crate) coros_lock: Mutex<()>,
     last: Mutex<String>,
 }
 impl Service {
@@ -72,6 +77,7 @@ impl Service {
             root,
             ingest,
             ticket: Mutex::new(None),
+            apple_event: Mutex::new(None),
             writer: Mutex::new(()),
             coros_lock: Mutex::new(()),
             last: Mutex::new(String::new()),
@@ -108,7 +114,6 @@ impl Service {
         mut body: Body,
         marker: Option<(String, String)>,
     ) -> Api<&'static str> {
-        use axum::body::HttpBody;
         if !matches!(ext, "zip" | "xml" | "json" | "tcx") {
             return Err(Code::BAD_REQUEST);
         }
@@ -144,15 +149,25 @@ impl Service {
         if size == 0 {
             return Err(Code::BAD_REQUEST);
         }
-        let name = format!("{:x}.{ext}", hash.finalize());
-        let dir = self.root.join("originals");
-        fs::create_dir_all(&dir).await.map_err(io)?;
-        let path = dir.join(&name);
-        let done = path.with_extension(format!("{ext}.ok"));
         let mut empty = false;
         if ext == "json" {
-            let v: Value = serde_json::from_slice(&fs::read(&temp).await.map_err(io)?)
+            let mut v: Value = serde_json::from_slice(&fs::read(&temp).await.map_err(io)?)
                 .map_err(|_| Code::BAD_REQUEST)?;
+            // Shortcuts' JSON action carries the original document as one text field.
+            // Hash and store the inner bytes so a retry matches a raw upload.
+            if marker.is_some() && v.get("onehealthPayload").is_some() {
+                let raw = v["onehealthPayload"].as_str().ok_or(Code::BAD_REQUEST)?;
+                let inner: Value = serde_json::from_str(raw).map_err(|_| Code::BAD_REQUEST)?;
+                if inner["schema"] != 2 || !inner["batches"].is_object() {
+                    return Err(Code::BAD_REQUEST);
+                }
+                hash = Sha256::new();
+                hash.update(raw.as_bytes());
+                let mut file = fs::File::create(&temp).await.map_err(io)?;
+                file.write_all(raw.as_bytes()).await.map_err(io)?;
+                file.sync_all().await.map_err(io)?;
+                v = inner;
+            }
             let batches = v["batches"].as_object().ok_or(Code::BAD_REQUEST)?;
             if marker.as_ref().is_some_and(|(k, _)| k == "history")
                 && v["schema"] == 2
@@ -171,6 +186,11 @@ impl Service {
                 empty = true
             }
         }
+        let name = format!("{:x}.{ext}", hash.finalize());
+        let dir = self.root.join("originals");
+        fs::create_dir_all(&dir).await.map_err(io)?;
+        let path = dir.join(&name);
+        let done = path.with_extension(format!("{ext}.ok"));
         if !empty && !done.exists() {
             fs::rename(&temp, &path).await.map_err(io)?;
             if let Err(e) = self.run(Some(&path)).await {
@@ -228,6 +248,20 @@ pub async fn init(s: Shared) -> Result<(), Error> {
     svc.run(None)
         .await
         .map_err(|_| "Web engine failed to initialize")?;
+    let migration = s.clone();
+    tokio::spawn(async move {
+        let _guard = migration.svc.writer.lock().await;
+        let root = migration.svc.root.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || engine::backfill_pulse(&root)).await,
+            Ok(Ok(()))
+        ) {
+            let _ = engine::write(
+                &migration.svc.root.join("progress.txt"),
+                "历史心率索引未完成，请检查原始文件".as_bytes(),
+            );
+        }
+    });
     let ingest = Router::new()
         .route("/apple/{kind}", get(checkpoint).post(push))
         .layer(middleware::from_fn_with_state(s.clone(), authenticate))
@@ -291,6 +325,16 @@ pub async fn init(s: Shared) -> Result<(), Error> {
     Ok(())
 }
 async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Response {
+    let record = |message: &str| {
+        Some(format!(
+            "{} · {}",
+            chrono::Local::now().format("%m-%d %H:%M"),
+            message
+        ))
+    };
+    let daily = req.uri().path() == "/apple/daily";
+    let posting = req.method() == "POST";
+    let empty_body = posting && req.body().size_hint().exact() == Some(0);
     let key = req
         .headers()
         .get("authorization")
@@ -298,6 +342,10 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
     if req.headers().contains_key("origin") || key.len() != 64 {
+        if daily && !req.headers().contains_key("origin") {
+            *s.svc.apple_event.lock().await =
+                record("未收到完整令牌，请检查指令首个文本及反向代理的 Authorization 请求头");
+        }
         return Code::UNAUTHORIZED.into_response();
     }
     {
@@ -316,11 +364,31 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
                 .await
                 .unwrap_or_default();
             if !bool::from(expected.ct_eq(&digest)) {
+                *s.svc.apple_event.lock().await =
+                    record("令牌无效或已过期，请重新扫码并替换指令中的配置");
                 return Code::UNAUTHORIZED.into_response();
             }
         }
     }
     let mut response = next.run(req).await;
+    let status = response.status();
+    if daily || posting || !status.is_success() {
+        let message = match (status.as_u16(), daily, posting) {
+            (200, true, false) => {
+                "已连接，等待健康数据。若一直停留在这里，请解锁 iPhone 并检查健康权限"
+            }
+            (200, true, true) => "日常数据已保存",
+            (200, false, _) => "日常数据和本批历史记录已同步",
+            (413, _, _) => "上传过大，请检查上传限制",
+            (422, true, _) => "没有可导入的日常数据，请检查健康读取权限和近期样本",
+            (422, false, _) => "历史数据无法导入，请检查历史样本",
+            (400, _, _) if empty_body => "收到空正文（0 字节），请下载安装 JSON 上传版快捷指令",
+            (400, true, _) => "日常数据格式或时间无效，未保存本批数据",
+            (400, false, _) => "历史数据格式或时间无效，未推进回填进度",
+            _ => "同步请求未完成，请稍后重试",
+        };
+        *s.svc.apple_event.lock().await = record(message);
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -361,8 +429,10 @@ async fn upload(State(s): State<Shared>, Path(ext): Path<String>, body: Body) ->
 async fn status(State(s): State<Shared>) -> Json<Value> {
     let svc = &s.svc;
     let scope = read(svc.root.join("scope.json")).await;
+    let phase = svc.ticket.lock().await.as_ref().map(pairing::Ticket::phase);
+    let event = svc.apple_event.lock().await.clone();
     Json(
-        json!({"mcpIp":env::var("OH_MCP_IP").ok(),"daily":svc.cursor("daily").await,"history":svc.cursor("history").await,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
+        json!({"applePhase":phase,"appleEvent":event,"mcpIp":env::var("OH_MCP_IP").ok(),"daily":svc.cursor("daily").await,"history":svc.cursor("history").await,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
     )
 }
 async fn control(
@@ -387,6 +457,7 @@ async fn control(
         "pair" => {
             let mut lock = svc.ticket.lock().await;
             *lock = None;
+            *svc.apple_event.lock().await = None;
             let key = random();
             put(
                 svc.root.join("upload.sha256"),
@@ -398,6 +469,7 @@ async fn control(
         "revoke" => {
             let mut lock = svc.ticket.lock().await;
             *lock = None;
+            *svc.apple_event.lock().await = None;
             let path = svc.root.join("upload.sha256");
             if path.exists() {
                 fs::remove_file(path).await.map_err(io)?;
@@ -430,6 +502,11 @@ async fn control(
                         .as_array()
                         .is_some_and(|a| a.iter().all(Value::is_string))
                     || !data["workouts"].is_boolean()
+                    || ["samples", "heartRate", "gps", "loads", "sleep"]
+                        .iter()
+                        .any(|k| data.get(*k).is_some_and(|v| !v.is_boolean()))
+                    || (data["gps"] == true && data["samples"] != true)
+                    || (data["samples"] == true && data["workouts"] != true)
                 {
                     return Err(Code::BAD_REQUEST);
                 }
@@ -460,6 +537,15 @@ async fn sleep(State(s): State<Shared>, Path(day): Path<String>) -> Api<Json<Val
         nights.get_mut(&day).map(Value::take).unwrap_or(json!([])),
     ))
 }
+async fn heart_rate(State(s): State<Shared>, Path(raw): Path<String>) -> Api<Json<Value>> {
+    let day = raw
+        .parse::<chrono::NaiveDate>()
+        .map_err(|_| Code::BAD_REQUEST)?;
+    let points = engine::heart_rate(&s.svc.root, day).map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        json!({"day":day,"columns":["timestampMs","bpm"],"points":points}),
+    ))
+}
 async fn training(State(s): State<Shared>) -> Json<Value> {
     Json(read(s.svc.root.join("summary/training.json")).await)
 }
@@ -480,7 +566,9 @@ pub(crate) async fn shortcut() -> Api<Response> {
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/heart-rate/{day}", get(heart_rate))
         .route("/api/training", get(training))
+        .route("/api/training/track", post(crate::track::track))
         .route("/api/sleep/{day}", get(sleep))
         .route("/api/import/{ext}", post(upload))
         .route("/api/control/{action}", post(control))

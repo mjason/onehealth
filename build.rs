@@ -43,7 +43,13 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/src");
     println!("cargo:rerun-if-changed=ui/react");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for (src, dst) in [("main", "app"), ("Center", "Center"), ("icons", "icons")] {
+    for (src, dst) in [
+        ("main", "app"),
+        ("Center", "Center"),
+        ("icons", "icons"),
+        ("Track", "Track"),
+        ("AssistantUI", "AssistantUI"),
+    ] {
         fs::write(
             out.join(format!("{dst}.js")),
             compile(Path::new(&format!("ui/src/{src}.tsx"))),
@@ -65,6 +71,6 @@ fn main() {
             "(function(exports){{\n{body}\n}})(modules['{name}']={{}});\n"
         ));
     }
-    js.push_str("export const {useState,useEffect,useRef,Fragment}=modules.react;export const {jsx,jsxs}=modules['react-jsx-runtime'];export const {createRoot}=modules['react-dom-client'];");
+    js.push_str("export const {useState,useEffect,useRef,useMemo,memo,Fragment}=modules.react;export const {jsx,jsxs}=modules['react-jsx-runtime'];export const {createRoot}=modules['react-dom-client'];");
     fs::write(out.join("react.js"), js).unwrap();
 }
