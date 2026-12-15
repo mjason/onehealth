@@ -1,0 +1,488 @@
+use super::*;
+use axum::{body::Body, extract::Path, http::HeaderMap};
+use chrono::NaiveDateTime;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+use subtle::ConstantTimeEq;
+use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
+type Api<T> = Result<T, Code>;
+fn io(_: std::io::Error) -> Code {
+    Code::INTERNAL_SERVER_ERROR
+}
+pub(crate) fn random() -> String {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("secure random");
+    format!("{:x}", Sha256::digest(b))
+}
+async fn put(file: PathBuf, bytes: &[u8]) -> Api<()> {
+    let tmp = file.with_extension(random());
+    fs::write(&tmp, bytes).await.map_err(io)?;
+    fs::rename(tmp, file).await.map_err(io)
+}
+async fn read(path: PathBuf) -> Value {
+    serde_json::from_slice(&fs::read(path).await.unwrap_or_default()).unwrap_or_default()
+}
+pub struct Service {
+    pub(crate) root: PathBuf,
+
+    pub(crate) ingest: SocketAddr,
+    pub(crate) ticket: Mutex<Option<pairing::Ticket>>,
+    writer: Mutex<()>,
+    coros_lock: Mutex<()>,
+    last: Mutex<String>,
+}
+impl Service {
+    pub fn new() -> Result<Self, Error> {
+        let root = env::var_os("OH_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+                if cfg!(target_os = "macos") {
+                    home.join("Library/Application Support/OneHealthWeb")
+                } else {
+                    home.join(".local/share/onehealth-web")
+                }
+            });
+        if !root.exists() {
+            std::fs::create_dir_all(&root)?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let root = root.canonicalize()?;
+        let ingest = env::var("OH_UPLOAD_BIND")
+            .unwrap_or_else(|_| {
+                let ip = env::var("OH_BIND")
+                    .ok()
+                    .and_then(|a| a.parse::<SocketAddr>().ok())
+                    .map(|a| a.ip())
+                    .filter(|ip| {
+                        !ip.is_unspecified()
+                            && env::var_os("OH_CERT_DIR").is_none()
+                            && env::var_os("OH_UPLOAD_URL").is_none()
+                    })
+                    .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+                SocketAddr::new(ip, 8732).to_string()
+            })
+            .parse::<SocketAddr>()?;
+        if ingest.ip().is_multicast()
+            || (ingest.ip().is_unspecified() && env::var_os("OH_UPLOAD_URL").is_none())
+        {
+            return Err("set OH_UPLOAD_BIND to one specific VPN address".into());
+        }
+        Ok(Self {
+            root,
+            ingest,
+            ticket: Mutex::new(None),
+            writer: Mutex::new(()),
+            coros_lock: Mutex::new(()),
+            last: Mutex::new(String::new()),
+        })
+    }
+    pub fn summary(&self) -> PathBuf {
+        self.root.join("summary/overview.json")
+    }
+    async fn run(&self, input: Option<&PathBuf>) -> Api<()> {
+        let root = self.root.clone();
+        let path = input.cloned();
+        tokio::task::spawn_blocking(move || {
+            engine::run(&root, path.as_deref()).map_err(|_| {
+                let _ = engine::write(
+                    &root.join("progress.txt"),
+                    "未完成，请检查文件格式与数据来源".as_bytes(),
+                );
+                Code::UNPROCESSABLE_ENTITY
+            })
+        })
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+        tokio::spawn(monitor::refresh(self.root.clone()));
+        Ok(())
+    }
+    async fn cursor(&self, kind: &str) -> String {
+        fs::read_to_string(self.root.join(format!("{kind}.cursor")))
+            .await
+            .unwrap_or_else(|_| "new".into())
+    }
+    async fn import(
+        &self,
+        ext: &str,
+        mut body: Body,
+        marker: Option<(String, String)>,
+    ) -> Api<&'static str> {
+        use axum::body::HttpBody;
+        if !matches!(ext, "zip" | "xml" | "json" | "tcx") {
+            return Err(Code::BAD_REQUEST);
+        }
+        let _guard = self.writer.try_lock().map_err(|_| Code::CONFLICT)?;
+        let limit = if ext == "json" {
+            32 * 1024 * 1024u64
+        } else {
+            4 * 1024 * 1024 * 1024u64
+        };
+        if body.size_hint().lower() > limit {
+            return Err(Code::PAYLOAD_TOO_LARGE);
+        }
+        let temp = self.root.join("upload.part");
+        let mut output = fs::File::create(&temp).await.map_err(io)?;
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        use http_body_util::BodyExt;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(60), body.frame())
+            .await
+            .map_err(|_| Code::REQUEST_TIMEOUT)?
+        {
+            if let Ok(bytes) = frame.map_err(|_| Code::BAD_REQUEST)?.into_data() {
+                size += bytes.len() as u64;
+                if size > limit {
+                    return Err(Code::PAYLOAD_TOO_LARGE);
+                }
+                output.write_all(&bytes).await.map_err(io)?;
+                hash.update(bytes);
+            }
+        }
+        output.sync_all().await.map_err(io)?;
+        drop(output);
+        if size == 0 {
+            return Err(Code::BAD_REQUEST);
+        }
+        let name = format!("{:x}.{ext}", hash.finalize());
+        let dir = self.root.join("originals");
+        fs::create_dir_all(&dir).await.map_err(io)?;
+        let path = dir.join(&name);
+        let done = path.with_extension(format!("{ext}.ok"));
+        let mut empty = false;
+        if ext == "json" {
+            let v: Value = serde_json::from_slice(&fs::read(&temp).await.map_err(io)?)
+                .map_err(|_| Code::BAD_REQUEST)?;
+            let batches = v["batches"].as_object().ok_or(Code::BAD_REQUEST)?;
+            if marker.as_ref().is_some_and(|(k, _)| k == "history")
+                && v["schema"] == 2
+                && [
+                    "SleepAnalysis",
+                    "RestingHeartRate",
+                    "HeartRateVariabilitySDNN",
+                    "VO2Max",
+                    "BodyMass",
+                    "BodyFatPercentage",
+                ]
+                .iter()
+                .all(|k| batches.get(*k) == Some(&json!({})))
+                && batches.len() == 6
+            {
+                empty = true
+            }
+        }
+        if !empty && !done.exists() {
+            fs::rename(&temp, &path).await.map_err(io)?;
+            if let Err(e) = self.run(Some(&path)).await {
+                if e == Code::UNPROCESSABLE_ENTITY {
+                    let _ = fs::remove_file(&path).await;
+                }
+                return Err(e);
+            }
+            put(done, b"ok").await?;
+        } else {
+            let _ = fs::remove_file(temp).await;
+        }
+        if let Some((kind, mut stamp)) = marker {
+            let old = self.cursor(&kind).await;
+            let history = kind == "history";
+            if old == "new" || old != "done" && (if history { stamp < old } else { stamp > old }) {
+                if history && stamp.as_str() < "2014-01-01" {
+                    stamp = "done".into()
+                }
+                put(self.root.join(format!("{kind}.cursor")), stamp.as_bytes()).await?;
+            }
+        }
+        Ok("OH_OK")
+    }
+    async fn coros(&self, mode: &str, id: Option<String>) -> Api<()> {
+        let _lock = self.coros_lock.try_lock().map_err(|_| Code::CONFLICT)?;
+        if !matches!(
+            mode,
+            "sync" | "history" | "archive" | "retry" | "pause" | "restore"
+        ) {
+            return Err(Code::BAD_REQUEST);
+        }
+        *self.last.lock().await = "正在处理高驰任务".into();
+        let failed = coros::run(&self.root.join("coros"), mode, id).await;
+        let Ok(failed) = failed else {
+            *self.last.lock().await = "高驰任务失败，请检查登录状态与网络".into();
+            return Err(Code::BAD_GATEWAY);
+        };
+        *self.last.lock().await = if failed {
+            "部分高驰查询失败，请重试"
+        } else {
+            "高驰任务已完成"
+        }
+        .into();
+        {
+            let _writer = self.writer.lock().await;
+            self.run(None).await?;
+        }
+        Ok(())
+    }
+}
+pub async fn init(s: Shared) -> Result<(), Error> {
+    let svc = &s.svc;
+    let upload = TcpListener::bind(svc.ingest).await?;
+    svc.run(None)
+        .await
+        .map_err(|_| "Web engine failed to initialize")?;
+    let ingest = Router::new()
+        .route("/apple/{kind}", get(checkpoint).post(push))
+        .layer(middleware::from_fn_with_state(s.clone(), authenticate))
+        .merge(pairing::routes())
+        .with_state(s.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(upload, ingest).await;
+    });
+    let mcp_ip = env::var("OH_MCP_IP").ok();
+    if let Some(ip) = mcp_ip {
+        let token = env::var("ONEHEALTH_TOKEN")?;
+        if token.len() < 32 {
+            return Err("ONEHEALTH_TOKEN too short".into());
+        }
+        mcp::listen(svc.root.clone(), ip, token)
+            .await
+            .map_err(|_| "MCP bind failed")?;
+    }
+    tokio::spawn(async move {
+        let svc = &s.svc;
+        let mut next = tokio::time::Instant::now();
+        let mut date = chrono::Local::now().date_naive();
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let today = chrono::Local::now().date_naive();
+            if date != today {
+                let _w = svc.writer.lock().await;
+                if svc.run(None).await.is_ok() {
+                    date = today;
+                }
+            }
+            if !svc.root.join("auto").exists() {
+                next = tokio::time::Instant::now();
+                continue;
+            }
+            if tokio::time::Instant::now() >= next {
+                let result = svc.coros("sync", None).await;
+                next = tokio::time::Instant::now()
+                    + Duration::from_secs(if result.is_ok() { 21600 } else { 1800 });
+                if result.is_ok() {
+                    let _ = svc.coros("archive", None).await;
+                }
+            } else {
+                let p = read(svc.root.join("coros/progress.json")).await;
+                let total = p["total"].as_u64().unwrap_or(0);
+                let done = p["done"].as_u64().unwrap_or(0);
+                let archived = p["archived"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v["items"].as_array().map_or(0, Vec::len) as u64)
+                            .sum::<u64>()
+                    })
+                    .unwrap_or(0);
+                if total > done + archived + p["errors"].as_u64().unwrap_or(0) {
+                    let _ = svc.coros("archive", None).await;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Response {
+    let key = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if req.headers().contains_key("origin") || key.len() != 64 {
+        return Code::UNAUTHORIZED.into_response();
+    }
+    {
+        let mut lock = s.svc.ticket.lock().await;
+        let digest = Sha256::digest(key.as_bytes());
+        if lock.as_ref().is_some_and(|t| t.valid(key, true))
+            && req.method() == "GET"
+            && req.uri().path() == "/apple/daily"
+        {
+            if let Err(code) = put(s.svc.root.join("upload.sha256"), &digest).await {
+                return code.into_response();
+            }
+            *lock = None;
+        } else {
+            let expected = fs::read(s.svc.root.join("upload.sha256"))
+                .await
+                .unwrap_or_default();
+            if !bool::from(expected.ct_eq(&digest)) {
+                return Code::UNAUTHORIZED.into_response();
+            }
+        }
+    }
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+async fn checkpoint(State(s): State<Shared>, Path(kind): Path<String>) -> Api<String> {
+    if !matches!(kind.as_str(), "daily" | "history") {
+        return Err(Code::BAD_REQUEST);
+    }
+    Ok(s.svc.cursor(&kind).await)
+}
+async fn push(
+    State(s): State<Shared>,
+    Path(kind): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Api<&'static str> {
+    if !matches!(kind.as_str(), "daily" | "history") {
+        return Err(Code::BAD_REQUEST);
+    }
+    let stamp = headers
+        .get("x-oh-time")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Code::BAD_REQUEST)?
+        .to_owned();
+    if stamp.len() != 19 || NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S").is_err() {
+        return Err(Code::BAD_REQUEST);
+    }
+    tokio::spawn(async move { s.svc.import("json", body, Some((kind, stamp))).await })
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+}
+async fn upload(State(s): State<Shared>, Path(ext): Path<String>, body: Body) -> Api<&'static str> {
+    tokio::spawn(async move { s.svc.import(&ext, body, None).await })
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+}
+async fn status(State(s): State<Shared>) -> Json<Value> {
+    let svc = &s.svc;
+    let scope = read(svc.root.join("scope.json")).await;
+    Json(
+        json!({"mcpIp":env::var("OH_MCP_IP").ok(),"daily":svc.cursor("daily").await,"history":svc.cursor("history").await,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
+    )
+}
+async fn control(
+    State(s): State<Shared>,
+    Path(action): Path<String>,
+    Json(data): Json<Value>,
+) -> Api<Json<Value>> {
+    let svc = &s.svc;
+    match action.as_str() {
+        "login-start" | "login-finish" => {
+            let _lock = svc.coros_lock.try_lock().map_err(|_| Code::CONFLICT)?;
+            let g = gateway::Gateway::new()
+                .await
+                .map_err(|_| Code::BAD_GATEWAY)?;
+            return g
+                .login(action == "login-start")
+                .await
+                .map(Json)
+                .map_err(|_| Code::BAD_GATEWAY);
+        }
+        "qr" => return pairing::start(svc).await,
+        "pair" => {
+            let mut lock = svc.ticket.lock().await;
+            *lock = None;
+            let key = random();
+            put(
+                svc.root.join("upload.sha256"),
+                &Sha256::digest(key.as_bytes()),
+            )
+            .await?;
+            return Ok(Json(json!({"key":key})));
+        }
+        "revoke" => {
+            let mut lock = svc.ticket.lock().await;
+            *lock = None;
+            let path = svc.root.join("upload.sha256");
+            if path.exists() {
+                fs::remove_file(path).await.map_err(io)?;
+            }
+        }
+        "auto" => {
+            let p = svc.root.join("auto");
+            if data["enabled"] == true {
+                put(p, b"1").await?;
+            } else if p.exists() {
+                fs::remove_file(p).await.map_err(io)?;
+            }
+        }
+        "scope" => {
+            let _w = svc.writer.lock().await;
+            let path = svc.root.join("scope.json");
+            let report = svc.root.join("report.json");
+            if data.is_null() {
+                if path.exists() {
+                    fs::remove_file(path).await.map_err(io)?;
+                }
+                if report.exists() {
+                    fs::remove_file(report).await.map_err(io)?;
+                }
+            } else {
+                if !data["days"]
+                    .as_u64()
+                    .is_some_and(|d| (1..=366).contains(&d))
+                    || !data["metrics"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string))
+                    || !data["workouts"].is_boolean()
+                {
+                    return Err(Code::BAD_REQUEST);
+                }
+                if report.exists() {
+                    fs::remove_file(report).await.map_err(io)?;
+                }
+                put(path, &serde_json::to_vec(&data).unwrap()).await?;
+            }
+            svc.run(None).await?;
+        }
+        "rebuild" => {
+            let _w = svc.writer.lock().await;
+            svc.run(None).await?;
+        }
+        _ => {
+            let id = data["id"].as_str().map(str::to_owned);
+            tokio::spawn(async move { s.svc.coros(&action, id).await })
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+        }
+    };
+    Ok(Json(json!({"ok":true})))
+}
+async fn sleep(State(s): State<Shared>, Path(day): Path<String>) -> Api<Json<Value>> {
+    chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|_| Code::BAD_REQUEST)?;
+    let mut nights = read(s.svc.root.join("summary/sleep.json")).await;
+    Ok(Json(
+        nights.get_mut(&day).map(Value::take).unwrap_or(json!([])),
+    ))
+}
+async fn training(State(s): State<Shared>) -> Json<Value> {
+    Json(read(s.svc.root.join("summary/training.json")).await)
+}
+pub(crate) async fn shortcut() -> Api<Response> {
+    let bytes = &include_bytes!("../resources/OneHealth Web.shortcut")[..];
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"OneHealth Web.shortcut\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/api/status", get(status))
+        .route("/api/training", get(training))
+        .route("/api/sleep/{day}", get(sleep))
+        .route("/api/import/{ext}", post(upload))
+        .route("/api/control/{action}", post(control))
+        .route("/OneHealth.shortcut", get(shortcut))
+}

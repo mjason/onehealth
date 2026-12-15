@@ -1,0 +1,16 @@
+/target
+/certs
+.env*
+
+!.env.example
+/data
+/.coros-mcp-skill-gateway-ts
+*.pem
+*.p12
+*.key
+*.zip
+*.tcx
+*.tar.gz
+*.log
+.DS_Store
+__pycache__/

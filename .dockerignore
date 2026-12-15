@@ -1,0 +1,17 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!src/*.rs
+!ui/
+!ui/*.html
+!ui/src/
+!ui/src/*.tsx
+!ui/src/*.css
+!ui/react/
+!ui/react/*.js
+!ui/react/LICENSE
+!resources/
+!resources/OneHealth Web.shortcut
+!LICENSE

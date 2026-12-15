@@ -1,0 +1,72 @@
+import json,urllib.request as u, tempfile, subprocess,os,time,pathlib,sys,plistlib
+from pathlib import Path
+os.chdir(Path(__file__).resolve().parents[1])
+def test():
+    def request(path,data=None,status=200,key=None):
+        api=path.startswith('/api')
+        headers={'X-OneHealth':'1','Content-Type':'application/json'} if api or data is not None else {}
+        if key:headers['Authorization']='Bearer '+key
+        try:
+            res=u.urlopen(u.Request('http://127.0.0.1:'+('18741' if api else '18742')+path,headers=headers,data=data if isinstance(data,bytes) or data is None else json.dumps(data).encode()),timeout=180)
+        except u.HTTPError as e:res=e
+        assert res.code==status,(path,res.code,status)
+        return res.read()
+    def upload(batch,key,kind='daily',stamp='2026-12-15 09:30:00',expected=200):
+        req=u.Request('http://127.0.0.1:18742/apple/'+kind,data=json.dumps(batch).encode(),headers={'Authorization':'Bearer '+key,'X-OH-Time':stamp,'Content-Type':'application/json'})
+        try:res=u.urlopen(req)
+        except u.HTTPError as e:res=e
+        assert res.code==expected,(kind,res.code)
+        if expected==200:assert res.read()==b'OH_OK'
+    request('/apple/daily',status=401)
+    key=json.loads(request('/api/control/pair',{}))['key']
+    assert request('/apple/daily',key=key)==b'new'
+    def qr():
+        ticket=json.loads(request('/api/control/qr',{}))
+        assert ticket['qr'] and ticket['url'].startswith('http://vpn.test:18742/apple/install#')
+        return {'nonce':ticket['url'].split('#')[1]}
+    old=qr()
+    nonce=qr()
+    request('/apple/install',old,status=410)
+    request('/apple/install')
+    assert request('/apple/OneHealth.shortcut')==Path('resources/OneHealth Web.shortcut').read_bytes()
+    config=json.loads(request('/apple/install',nonce))['config']
+    request('/apple/install',nonce,status=410)
+    assert request('/apple/daily',key=key)==b'new'
+    address,newkey=config.split('|')
+    assert address=='http://vpn.test:18742/apple'
+    assert request('/apple/daily',key=newkey)==b'new'
+    request('/apple/daily',key=key,status=401)
+    key=newkey
+    print('QR renewal, single claim, signed download and activation passed')
+    batch={'schema':2,'batches':{'StepCount':{'source':'Apple Watch','start':'2026-12-15T08:00:00+08:00','end':'2026-12-15T08:05:00+08:00','value':'555','unit':'count'}}}
+    upload(batch,key)
+    upload(batch,key)
+    assert request('/apple/daily',key=key)==b'2026-12-15 09:30:00'
+    upload({'schema':2,'batches':{}},key,stamp='2026-12-15 10:00:00',expected=422)
+    assert request('/apple/daily',key=key)==b'2026-12-15 09:30:00'
+    upload(batch,key,'history','2026-11-30 09:30:00')
+    assert request('/apple/history',key=key)==b'2026-11-30 09:30:00'
+    assert json.loads(request('/api/overview'))['daily']['2026-12-15']['步数']==555
+    request('/api/control/revoke',{})
+    request('/apple/daily',status=401,key=key)
+    request('/api/control/scope',{'metrics':['步数'],'days':30,'workouts':False})
+    assert Path(tmp,'report.json').is_file()
+    request('/api/control/scope',{'days':0},status=400)
+    assert Path(tmp,'report.json').is_file()
+    request('/api/control/scope',b'null')
+    assert not Path(tmp,'report.json').exists()
+    print('ingest, checkpoint, retry, revocation and MCP scope passed',flush=True)
+    if len(sys.argv)>1:
+        req=Path(sys.argv[1]).read_bytes()
+        print(request('/api/import/zip',req),flush=True)
+        d=json.loads(request('/api/overview'))
+        print(len(d['daily']),len(d['workouts']),d['insights']['scores'].get('2026-12-15'))
+with tempfile.TemporaryDirectory() as tmp:
+    env=dict(os.environ,OH_DATA=tmp,OH_UPLOAD_URL='http://vpn.test:18742/apple',OH_BIND='127.0.0.1:18741',OH_UPLOAD_BIND='127.0.0.1:18742')
+    for k in ['OH_CERT_DIR','OH_MCP_IP','DEEPSEEK_API_KEY']:env.pop(k,None)
+    p=subprocess.Popen(['target/debug/onehealth-web'],env=env)
+    try:
+        time.sleep(1)
+        assert p.poll() is None
+        test()
+    finally:p.terminate();p.wait()

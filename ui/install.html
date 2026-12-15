@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>配对 iPhone · OneHealth</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f6f5;color:#17332e}main{max-width:470px;margin:auto;padding:44px 22px}
+b{color:#137461}h1{font-size:28px;margin:12px 0}p{color:#566862}section{padding:21px;background:white;border-radius:22px;margin:18px 0}
+button,a{display:block;width:100%;text-align:center;font:inherit;font-weight:600;border-radius:13px;padding:12px;background:#116956;color:white;border:0;text-decoration:none;margin:12px 0}
+button:disabled{opacity:.5}textarea{width:100%;font:15px monospace;resize:none;border:1px solid #bfd6ce;border-radius:10px;padding:10px}
+small{overflow-wrap:anywhere} [hidden]{display:none}
+</style>
+<main>
+<b>OneHealth</b><h1>连接 iPhone</h1>
+<small id="server"></small>
+<section id="intro"><strong>确认这是你的服务器</strong>
+<p>仅在自己的设备上领取配置。首次运行新指令连接成功后，原上传令牌将失效。</p>
+<button id="claim">领取配对配置</button></section>
+<section id="setup" hidden>
+<strong>1　复制配置</strong><p>请在 15 分钟内完成首次连接。配置包含私人令牌，请勿分享。</p>
+<textarea readonly rows="3" id="config" aria-label="配对配置"></textarea>
+<button id="copy">复制整段配置</button>
+<strong>2　添加快捷指令</strong>
+<p>在「文件」的下载目录打开指令，将配置粘贴到导入提示框。没有提示时，编辑指令的第一个文本。</p>
+<a href="OneHealth.shortcut" download>下载 OneHealth Web</a>
+<strong>3　解锁并运行</strong>
+<p>允许读取健康数据和访问服务器。如遇共享数量限制，在「设置 → App → 快捷指令 → 高级」允许共享大量数据。</p>
+</section><p id="status" role="status"></p>
+</main>
+<script>
+const el=id=>document.getElementById(id), nonce=location.hash.slice(1);
+history.replaceState(null,"",location.pathname);
+el("server").textContent=location.origin;
+el("claim").onclick=async()=>{
+ el("claim").disabled=true;
+ try{
+ const res=await fetch(location.pathname,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nonce})});
+ if(!res.ok)throw Error();
+ el("config").value=(await res.json()).config;
+ el("intro").hidden=true;el("setup").hidden=false;
+ setTimeout(()=>{el("config").value="";el("setup").hidden=true;el("status").textContent="配置已隐藏。如未完成，请重新扫码。"},900000)
+ }catch{el("status").textContent="无法领取，链接可能已过期或已使用。请在数据中心重新生成二维码。"}
+};
+el("copy").onclick=async()=>{
+ const field=el("config");field.focus();field.select();field.setSelectionRange(0,field.value.length);
+ try{if(navigator.clipboard)await navigator.clipboard.writeText(field.value);else if(!document.execCommand("copy"))throw Error();
+ el("copy").textContent="已复制"}catch{el("copy").textContent="请长按上方文本，全选后复制"}
+};
+</script>
+</html>

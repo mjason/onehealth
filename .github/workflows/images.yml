@@ -1,0 +1,63 @@
+name: Build and test Docker images
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Build and smoke test
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python3 tests/shortcut.py
+          docker compose config -q
+          image=$(docker compose config --images)
+          docker build --pull -t "$image" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$ARCH"
+          bash tests/docker.sh "$image"
+          docker save "$image" | gzip -1 > "onehealth-linux-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-${{ matrix.arch }}
+          path: onehealth-linux-*.tar.gz
+          compression-level: 0
+          retention-days: 3
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Publish both architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp .env.example env.example
+          sha256sum onehealth-linux-{amd64,arm64}.tar.gz compose.yaml env.example > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "OneHealth $GITHUB_REF_NAME" --notes-file RELEASE.md onehealth-linux-*.tar.gz compose.yaml env.example SHA256SUMS

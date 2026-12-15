@@ -1,0 +1,23 @@
+name: onehealth
+services:
+  onehealth:
+    image: onehealth:v0.1.0
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      OH_UPLOAD_URL: "${OH_UPLOAD_URL:-http://127.0.0.1:8732/apple}"
+      OH_WEB_HOST: "${OH_WEB_HOST:-}"
+    ports:
+      - "${ONEHEALTH_IP:-127.0.0.1}:8731:8731"
+      - "${ONEHEALTH_IP:-127.0.0.1}:8732:8732"
+    volumes:
+      - health:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  health:
