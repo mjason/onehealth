@@ -9,6 +9,8 @@ pub struct Question {
     selected: chrono::NaiveDate,
     revision: usize,
     weather: Option<String>,
+    #[serde(rename = "utcOffsetMinutes")]
+    utc_offset_minutes: Option<i32>,
 }
 #[derive(Serialize, Deserialize)]
 struct Exchange {
@@ -319,6 +321,7 @@ async fn respond(
                 request.selected,
                 feed.as_ref(),
                 request.weather.as_deref(),
+                request.utc_offset_minutes,
             )
             .await?;
             (text, calls, false)

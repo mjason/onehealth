@@ -1,4 +1,4 @@
-import {Markdown,Weather,readAnswer,type Forecast} from "./AssistantUI.js";
+import {Markdown,Weather,readAnswer,useWeather} from "./AssistantUI.js";
 import { Center, TrainingDetail, TrainingPlot } from "./Center.js";
 import { useState, useEffect, useRef, Fragment } from "./react.js";
 import { createRoot } from "./react.js";
@@ -519,7 +519,7 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
 }) {
   const [memory,setMemory]=useState<{memories:string[];digest:string;covered:number}>({memories:[],digest:"",covered:0}),
     [serverDay,setServerDay]=useState(""),
-    [weather,setWeather]=useState<Forecast|null>(null),
+    weather=useWeather(visible&&d.assistant),
     [partial,setPartial]=useState(""),
     [stage,setStage]=useState(""),
     [lab,setLab]=useState<Lab|null>(null),
@@ -599,9 +599,13 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
     follow.current=true;
     wait(true);fail("");open("");setPanel("");setPartial("");setStage("正在分析…");
     try {
+      if(weather.loading)setStage("正在获取本地天气…");
+      const weatherId=await weather.forQuestion();
+      setStage("正在分析…");
+      const now=new Date();
       const res=await fetch("/api/assistant",{
         method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json","Accept":"application/x-ndjson"},
-        body:JSON.stringify({question:draft.trim(),revision:history.length,selected:day,weather:weather&&weather.until>Date.now()?weather.id:undefined})
+        body:JSON.stringify({question:draft.trim(),revision:history.length,selected:new URLSearchParams(location.search).has("date")?day:local(now),weather:weatherId,utcOffsetMinutes:-now.getTimezoneOffset()})
       });
       if(!res.ok)throw Error(res.status===400?"请检查输入，不要发送密码、密钥或超长内容。":res.status===409?"对话已在其他设备更新，请确认后再发送。":
         res.status===429?"助理正在回答上一条问题。":
@@ -734,7 +738,7 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
         <div className="input-actions">
           <button aria-label="助理工具" title="监控、记忆和研究" aria-expanded={menu==="tools"} onClick={()=>toggle("tools")}><Plus/></button>
           <button aria-label="分析日期和刷新" title={day+" · 切换日期或刷新"} aria-expanded={menu==="date"} onClick={()=>toggle("date")}><CalendarDays/>{day===today?"今天":day.slice(5).replace("-","/")}</button>
-          <Weather value={weather} change={setWeather} info={menu==="weather"} show={v=>{if(panel)setPanel("");open(v?"weather":"")}}/>
+          <Weather weather={weather} info={menu==="weather"} show={v=>{if(panel)setPanel("");open(v?"weather":"")}}/>
           <button type="button" className="today-action" aria-label="今日训练" title="今日训练" disabled={busy||pending||!d.assistant} onClick={()=>{edit("结合当前可用的天气和逐小时预报、最近几次跑步复盘、此前 28 天的恢复记录及有效天数、近 7 天记录和高驰今日日历，安排今天的训练。适合休息就告诉我原因，已有训练不要重复排课，否则生成一份高驰训练草案。");field.current?.focus()}}><Runner/><span>今日训练</span></button>
           <button className="send-chat" aria-label="发送给 DeepSeek" title="发送 · Shift + Enter 换行" disabled={!ready||busy||pending||offline||!d.assistant||!draft.trim()} onClick={send}><ArrowUp/></button>
         </div>

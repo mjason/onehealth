@@ -84,31 +84,79 @@ function sky(code:number){
   if(code>=71&&code<=77||code>=85)return "雪";
   return "雨";
 }
-export function Weather({value,change,info,show}:{info:boolean;show:(v:boolean)=>void;value:Forecast|null;change:(x:Forecast|null)=>void}){
+const preference="onehealth.weather";
+function optedOut(){
+  try{return localStorage.getItem(preference)==="off"}catch{return false}
+}
+export function useWeather(visible:boolean){
+  const [value,change]=useState<Forecast|null>(null);
   const [message,setMessage]=useState(""),[loading,setLoading]=useState(false);
-  const active=useRef(0);
-  useEffect(()=>()=>{active.current++},[]);
+  const [enabled,setEnabled]=useState(()=>!optedOut());
+  const cache=useRef<Forecast|null>(null);
+  const pending=useRef<Promise<Forecast|null>|null>(null);
+  const retry=useRef(0),generation=useRef(0);
+  function cancel(){
+    generation.current++;
+    pending.current=null;
+    setLoading(false);
+  }
+  function enable(on:boolean){
+    try{localStorage.setItem(preference,on?"on":"off")}catch{}
+    cancel();setEnabled(on);retry.current=0;cache.current=null;change(null);setMessage("");
+    if(on)locate(true);
+  }
+  function locate(force=false):Promise<Forecast|null>{
+    if(!force&&(!enabled||!visible||document.hidden||optedOut()))return Promise.resolve(null);
+    if(!force&&cache.current&&cache.current.until>Date.now())return Promise.resolve(cache.current);
+    if(pending.current)return pending.current;
+    if(!force&&retry.current>Date.now())return Promise.resolve(null);
+    if(!isSecureContext||!navigator.geolocation){
+      setMessage("请通过 HTTPS 打开，并启用浏览器定位");return Promise.resolve(null);
+    }
+    const id=++generation.current;
+    cache.current=null;change(null);setLoading(true);setMessage("");
+    const job=new Promise<GeolocationPosition>((resolve,reject)=>{
+      navigator.geolocation.getCurrentPosition(resolve,reject,{timeout:9000,maximumAge:300000});
+    }).then(async pos=>{
+      if(generation.current!==id||optedOut())return null;
+      const res=await fetch("/api/weather",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},
+        body:JSON.stringify({latitude:+pos.coords.latitude.toFixed(1),longitude:+pos.coords.longitude.toFixed(1)})});
+      if(!res.ok)throw Error();
+      const data=await res.json();
+      if(generation.current!==id||optedOut())return null;
+      const snapshot={...data,until:Date.now()+15*60000};
+      cache.current=snapshot;change(snapshot);return snapshot;
+    }).catch(e=>{
+      if(generation.current===id){
+        retry.current=e.code===1?Infinity:Date.now()+60000;
+        setMessage(e.code===1?"定位被拒绝，可在网站设置中允许":"天气暂不可用，仍可继续对话");
+      }
+      return null;
+    }).finally(()=>{
+      if(generation.current===id){pending.current=null;setLoading(false)}
+    });
+    pending.current=job;
+    return job;
+  }
   useEffect(()=>{
-    if(!value)return;
-    const timer=setTimeout(()=>{change(null);setMessage("天气已过期，请重新定位")},Math.max(0,value.until-Date.now()));
-    return ()=>clearTimeout(timer);
-  },[value]);
-  const locate=()=>{
-    if(!isSecureContext||!navigator.geolocation){setMessage("请通过 HTTPS 打开，并启用浏览器定位");return}
-    const id=++active.current;
-    change(null);setLoading(true);setMessage("");show(false);
-    const error=(s:string)=>{if(active.current===id){setLoading(false);setMessage(s)}};
-    navigator.geolocation.getCurrentPosition(async pos=>{
-      if(id!==active.current)return;
-      try{
-        const res=await fetch("/api/weather",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},
-          body:JSON.stringify({latitude:+pos.coords.latitude.toFixed(1),longitude:+pos.coords.longitude.toFixed(1)})});
-        if(!res.ok)throw Error();
-        const data=await res.json();
-        if(id===active.current){change({...data,until:Date.now()+15*60000});setLoading(false)}
-      }catch{error("天气暂不可用，仍可继续对话")}
-    },e=>error(e.code===1?"定位被拒绝，可在网站设置中允许":"未能定位，请稍后重试"),{timeout:10000,maximumAge:300000});
-  };
+    if(!visible||!enabled)return;
+    const refresh=()=>{if(!document.hidden)locate()};
+    const sync=(e:StorageEvent)=>{if(e.key===preference){cancel();cache.current=null;change(null);retry.current=0;setEnabled(!optedOut())}};
+    refresh();
+    const timer=setInterval(refresh,30000);
+    document.addEventListener("visibilitychange",refresh);
+    window.addEventListener("storage",sync);
+    return ()=>{cancel();clearInterval(timer);document.removeEventListener("visibilitychange",refresh);window.removeEventListener("storage",sync)};
+  },[visible,enabled]);
+  async function forQuestion(){
+    // Do not block a question indefinitely on a browser permission dialog.
+    const item=await Promise.race([locate(),new Promise<null>(resolve=>setTimeout(()=>resolve(null),6000))]);
+    return !optedOut()?item?.id:undefined;
+  }
+  return {value,message,loading,enabled,enable,forQuestion};
+}
+export function Weather({weather,info,show}:{weather:ReturnType<typeof useWeather>;info:boolean;show:(v:boolean)=>void}){
+  const {value,message,loading,enabled,enable}=weather;
   const c=value?.current;
   return <>
     <button type="button" className={c?"has-weather":""} title={message||"本地天气"} aria-label="使用本地天气" aria-expanded={info} onClick={()=>show(!info)}>
@@ -118,10 +166,10 @@ export function Weather({value,change,info,show}:{info:boolean;show:(v:boolean)=
     {info&&<div className="composer-flyout weather-info">
       {message&&<div role="status">{message}</div>}
       {c&&<div><strong>{sky(+c.weather_code)} {c.temperature_2m}°C · 体感 {c.apparent_temperature}°C</strong><br/>{String(c.time).replace("T"," ")} · 湿度 {c.relative_humidity_2m}% · 风速 {c.wind_speed_10m} km/h · 阵风 {c.wind_gusts_10m} km/h · 降水 {c.precipitation} mm</div>}
-      定位取整至 0.1° 后，经服务器向 <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> 查询。15 分钟内对话附带天气和逐小时预报，模型不接收坐标。
+      定位取整至 0.1° 后，经服务器向 <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> 查询。打开助理时自动查询，约每 15 分钟更新。模型接收天气和逐小时预报，不接收坐标。
       <div className="agent-tabs">
-        <button onClick={locate} disabled={loading}>{c?"刷新天气":"定位并获取天气"}</button>
-        {(loading||c)&&<button onClick={()=>{active.current++;change(null);setLoading(false);show(false)}}>关闭天气</button>}
+        <button onClick={()=>{enable(true);show(false)}} disabled={loading}>{c?"刷新天气":"定位并获取天气"}</button>
+        {enabled&&<button onClick={()=>{enable(false);show(false)}}>关闭自动天气</button>}
       </div>
     </div>}
   </>

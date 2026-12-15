@@ -22,7 +22,7 @@ docker compose pull
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.2.0`。
+打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.2.1`。
 
 从旧版离线部署切换时，保留原 .env 和 health 卷，在原目录将旧 compose.yaml 备份后换成仓库版本。自定义过端口或挂载时先合并更改。
 
@@ -37,7 +37,7 @@ docker load -i onehealth-linux-amd64.tar.gz
 docker compose up -d
 ```
 
-3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.2.0 .` 代替下载和载入镜像。
+3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.2.1 .` 代替下载和载入镜像。
 
 ### 可选配置
 
@@ -132,7 +132,7 @@ OH_DATA=/private/onehealth ./onehealth-web
 
 助理支持流式 Markdown、列表、表格与代码块。反向代理应关闭对 `/api/assistant` 的响应缓冲，以便逐段显示。仅在模型完成且服务端保存成功后，回答才会出现在历史中。
 
-点击「使用本地天气」并确认后，浏览器请求一次定位。需要 HTTPS 或 localhost。经纬度在浏览器端取至小数点后一位，再由 Rust 服务经 HTTPS 查询 [Open-Meteo](https://open-meteo.com/) 的当前天气和 8 小时逐小时预报。服务端以内存缓存天气，20 分钟后失效。页面在 15 分钟内给提问附上天气引用，关闭后不再附带。模型收到天气，不接收定位坐标。回答中提到的天气会随对话保存。部署时请遵循 [Open-Meteo 使用条款](https://open-meteo.com/en/terms)。
+打开已配置的助理时，浏览器默认请求定位，首次需用户授权。需要 HTTPS 或 localhost。经纬度在浏览器端取至小数点后一位，再由 Rust 服务经 HTTPS 查询 [Open-Meteo](https://open-meteo.com/) 的当前天气和 8 小时逐小时预报。服务端以内存缓存天气，20 分钟后失效。助理页在前台约每 15 分钟自动更新，提问默认附上天气引用和浏览器的 UTC 偏移，服务端据此计算当前当地日期与时间。拒绝定位或天气超时仍可使用对话。点击输入框里的天气按钮可关闭自动天气，选择保存在当前浏览器。模型收到天气，不接收定位坐标。回答中提到的天气会随对话保存。部署时请遵循 [Open-Meteo 使用条款](https://open-meteo.com/en/terms)。
 
 助理使用 [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/) 的 deepseek-flash。提问会发送问题、部分对话、长期记忆、摘要、监控名称和所调用工具的结果，结果可能包含健康数据。可在消息下展开计算详情。对话摘要、工具调用和自动修复可能产生额外 API 费用。
 
