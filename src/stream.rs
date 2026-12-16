@@ -6,10 +6,22 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub type Feed = mpsc::Sender<Bytes>;
+#[derive(Clone)]
+pub struct Feed {
+    tx: mpsc::Sender<Bytes>,
+    partial: std::sync::Arc<std::sync::Mutex<String>>,
+}
+impl Feed {
+    pub async fn closed(&self) {
+        self.tx.closed().await
+    }
+    pub fn partial(&self) -> String {
+        self.partial.lock().unwrap().clone()
+    }
+}
 pub async fn emit(tx: Option<&Feed>, event: Value) {
     if let Some(tx) = tx {
-        let _ = tx.send(format!("{event}\n").into()).await;
+        let _ = tx.tx.send(format!("{event}\n").into()).await;
     }
 }
 struct Events(mpsc::Receiver<Bytes>);
@@ -26,7 +38,10 @@ impl Body for Events {
 pub fn open() -> (Feed, Response) {
     let (tx, rx) = mpsc::channel(64);
     (
-        tx,
+        Feed {
+            tx,
+            partial: Default::default(),
+        },
         (
             [
                 ("content-type", "application/x-ndjson"),
@@ -78,6 +93,7 @@ pub async fn read(mut res: reqwest::Response, tx: &Feed) -> Result<Value, Code> 
             match event["type"].as_str() {
                 Some("response.output_text.delta") => {
                     if let Some(text) = event["delta"].as_str() {
+                        tx.partial.lock().unwrap().push_str(text);
                         emit(Some(tx), json!({"delta":text})).await
                     }
                 }

@@ -49,6 +49,8 @@ fn main() {
         ("icons", "icons"),
         ("Track", "Track"),
         ("AssistantUI", "AssistantUI"),
+        ("CodeBlock", "CodeBlock"),
+        ("Markdown", "Markdown"),
     ] {
         fs::write(
             out.join(format!("{dst}.js")),
@@ -71,6 +73,6 @@ fn main() {
             "(function(exports){{\n{body}\n}})(modules['{name}']={{}});\n"
         ));
     }
-    js.push_str("export const {useState,useEffect,useRef,useMemo,memo,Fragment}=modules.react;export const {jsx,jsxs}=modules['react-jsx-runtime'];export const {createRoot}=modules['react-dom-client'];");
+    js.push_str("export const {useState,useEffect,useLayoutEffect,useRef,useMemo,memo,Fragment}=modules.react;export const {jsx,jsxs}=modules['react-jsx-runtime'];export const {createRoot}=modules['react-dom-client'];");
     fs::write(out.join("react.js"), js).unwrap();
 }

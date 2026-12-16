@@ -1,20 +1,22 @@
-## v0.2.1
+## v0.3.0
 
-- 助理默认使用提问时的当地日期、时间和 UTC 偏移。切换查询日期不会改变当前时间。
-- 打开助理时自动请求浏览器定位，授权后查询当前天气和未来 8 小时预报。助理页在前台约每 15 分钟自动刷新。
-- 可在输入框的天气菜单关闭自动天气。拒绝定位或查询超时时仍可正常提问。
+### 助理与代码库
 
-### v0.2.0 主要功能
+- 新增「代码与记忆」页面。可以查看长期记忆、监控、研究和可复用的 JavaScript 模块，包括源码、测试、版本和引用次数。
+- 助理可以创建和更新模块，经过离线测试后保存。自动生成的 `index.js` 汇集 JSDoc 和导出信息，支持正则检索和按需加载。
+- 交互式 `code_eval` 支持 ES 模块、静态 `import`、顶层 `await` 和 `export default`，兼容旧脚本的 `return`。只读 `node:fs` 和 `node:fs/promises` 仅能访问代码库快照。
 
-- 训练详情新增 GPS 轨迹、配速、心率、步频、分圈和跑后复盘。助理可结合历史训练及恢复数据生成当天的高驰训练草案，由你确认后写入。
-- 对话支持流式 Markdown、表格和代码块。输入框整合日期、工具和天气，优化手机布局与长对话滚动。
-- 定位获准后，按约 0.1° 精度查询 Open-Meteo 的当前天气和逐小时预报。
-- iPhone 快捷指令改用 JSON 上传，数据中心显示配对和接收状态。
-- 支持通过 OH_WEB_TOKEN 启用 Web 登录。
+### 对话体验
+
+- 支持停止生成、编辑提问、重新回答、切换回答版本和复制回答。停止后保留已收到的文字。
+- 每轮提问自动带上当地时间。支持按城市或地址查天气，定位失败时可沿用上次的粗略位置，也可手动更换城市。
+- 改进流式 Markdown、中文标点、加粗内的行内代码、嵌套列表和表格。代码块支持语法高亮、复制和自动换行。
+- 修复指标页和对话滚动问题，优化移动端布局与高驰训练卡片的中文提示。
 
 ### 升级提示
 
-升级前请备份资料库并保留原有数据卷。使用旧版 Compose 的用户请合并新版配置。开启登录时请通过 HTTPS 访问。使用旧快捷指令的用户请在数据中心重新配对并安装 JSON 上传版，检查 iPhone 个人自动化指向的指令。
+- 请先备份资料库并保留原有数据卷。使用固定镜像标签时，把 `ONEHEALTH_IMAGE` 更新为 `ghcr.io/mjason/onehealth:v0.3.0` 再拉取镜像。旧版 Compose 请确认仍传入 `OH_WEB_TOKEN`。
+- **启用助理前请了解联网能力。** 交互式脚本可同时使用健康数据和 `fetch`，有将记录发送给外部站点的能力。可在工具调用详情检查访问站点和代码。停止或编辑对话无法撤销已经发出的请求和已完成的高驰写入。留空 `DEEPSEEK_API_KEY` 可关闭助理。
 
 ### 安装
 
@@ -23,7 +25,7 @@ OneHealth Web 自托管个人健康资料库，支持 Apple 健康导入、快�
 在线部署可使用 [GitHub Packages](https://github.com/mjason/onehealth/pkgs/container/onehealth) 的多架构镜像和仓库的 [compose.yaml](https://raw.githubusercontent.com/mjason/onehealth/main/compose.yaml)。
 
 ```sh
-docker pull ghcr.io/mjason/onehealth:v0.2.1
+docker pull ghcr.io/mjason/onehealth:v0.3.0
 ```
 
 离线部署请下载对应平台的 Docker 镜像和 compose.yaml。Intel / AMD 选 amd64，Apple Silicon 和 ARM 服务器选 arm64。可使用 SHA256SUMS 校验。

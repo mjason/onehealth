@@ -22,7 +22,7 @@ docker compose pull
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.2.1`。
+打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.3.0`。
 
 从旧版离线部署切换时，保留原 .env 和 health 卷，在原目录将旧 compose.yaml 备份后换成仓库版本。自定义过端口或挂载时先合并更改。
 
@@ -37,7 +37,7 @@ docker load -i onehealth-linux-amd64.tar.gz
 docker compose up -d
 ```
 
-3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.2.1 .` 代替下载和载入镜像。
+3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.3.0 .` 代替下载和载入镜像。
 
 ### 可选配置
 
@@ -69,7 +69,7 @@ OH_DATA 指定私有目录，macOS 默认 ~/Library/Application Support/OneHealt
 
 ## 页面地址
 
-健康概览使用 /，健康指标使用 /metrics，训练记录使用 /workouts，单次训练详情使用 /workouts/detail，个人助理使用 /assistant，数据中心使用 /data。助理的监控、记忆、研究面板分别使用 /assistant/monitors、/assistant/memory、/assistant/research。
+健康概览使用 /，健康指标使用 /metrics，训练记录使用 /workouts，单次训练详情使用 /workouts/detail，个人助理使用 /assistant，数据中心使用 /data。左侧「代码与记忆」的代码库入口为 /assistant/code。临时计算保留在对应的对话中。长期记忆与自动摘要分开展示。监控、记忆、研究面板分别使用 /assistant/monitors、/assistant/memory、/assistant/research。
 
 页面支持直接访问、刷新和浏览器前进后退。日期、指标、趋势天数、运动类型和所选训练的起始时间按需写入查询参数。地址会出现在浏览历史及可能的代理日志中，分享链接前请检查这些信息。
 
@@ -94,8 +94,10 @@ OH_DATA 指定私有目录，macOS 默认 ~/Library/Application Support/OneHealt
 个人助理为单一连续会话，地址为 /assistant。旧书签 /#assistant 会自动切换到新地址。Enter 发送，Shift + Enter 换行。所有已完成的问答、计算代码和返回结果以明文写入 OH_DATA/conversation.json，同一资料库的设备共享。旧版仅在网页内存中的对话无法自动恢复。
 
 - 以「记住：」开头写入一条明确的长期记忆，例如「记住：我的目标是秋季半马」。可存 32 条，每条最多 240 字。用「查看记忆」检查，或「忘记：秋季半马」按文本匹配移除。移除后也会重置摘要并停止引用此前的问答，原文仍可回看。不要在聊天里输入密钥。
-- 近期上下文保留 5 轮，按问题关键词再匹配最多 3 轮较早对话。未压缩的普通对话超过 8 轮时，在下次提问前用 DeepSeek 合并早期记录和旧摘要。失败时采用本地片段。摘要与记忆可在页内展开查看。
-- 助理只有 code_eval 一个函数工具。Rust 用同一程序的独立子进程运行 Boa，提供日指标、分期、运动和分圈等派生数据副本。执行时清空环境变量，关闭模块加载，不提供主机文件、网络或命令接口。单次 4 秒，堆分配限额 256 MiB，输出上限 8192 字节，每轮最多 4 次。此功能与对外 MCP 共享范围独立。
+- 近期上下文按 4 轮一组滑动，最多保留 8 轮，按问题关键词再匹配最多 3 轮较早对话。未压缩的普通对话超过 8 轮时，在下次提问前用 DeepSeek 合并早期记录和旧摘要。失败时采用本地片段。摘要与记忆可在页内展开查看。
+- 助理使用 weather 查询天气，用 code_eval 处理个人数据。Rust 用同一程序的独立子进程运行 Boa，提供日指标、分期、运动和分圈等派生数据副本。执行时清空环境变量，模块加载仅限资料库中已发布的代码，不提供主机文件或命令接口。交互计算单次 12 秒，堆分配限额 256 MiB，输出上限 8192 字节，每轮最多 4 次。此功能与对外 MCP 共享范围独立。
+- 交互式 `code_eval` 在同一上下文开放 `data`、`Date` 和 `await fetch(url, options)`。**模型生成的代码可以向外部站点发送健康数据。** 工具调用会显示访问的站点和代码。停止生成不能撤销已发出的请求。不会自动附带浏览器 Cookie、服务器密钥或系统代理设置。
+- 支持公网 HTTP(S) 请求、方法、请求头、文本请求体、JSON 和文本响应。单次请求限 9 秒、响应限 2 MiB，最多 5 次重定向。内网、回环和链路本地地址不可访问。使用合成地址的 VPN 网络请用 HTTPS 域名。监控、研究的批量回测保持离线。
 - 监控保存在 OH_DATA/monitors.json。首次有数据时预设 7 天睡眠均值和总跑量，可随时停止。要求助理持续跟踪某个指标时，助理可用 code_eval 的 monitor 参数提交新算法，支持 1 到 180 天日指标、跑量和跑步时长的均值、中位数、总和、最小、最大和线性趋势。最多 12 个。每个候选算法需在 6 组合成输入和 4 个真实时间窗口上与 Rust 参考值一致。无数据为缺失。数值验证不代表医疗准确性。
 - 启动、同步、导入和跨日重新汇总后本地重算。验证失败时优先回退，无法回退则暂停使用。服务每分钟检查待修复项目，配置密钥后，同一工具每天最多一轮自动修复，每轮最多 2 次模型请求。只提交数学操作和模拟测试反馈，不提交真实健康样本。通过验证后重新启用，可查看版本和源码。自动改进范围限于分析算法，不改模型参数、健康记录、权限或训练计划。
 
@@ -130,9 +132,42 @@ OH_DATA=/private/onehealth ./onehealth-web
 
 ## 助理与检查
 
-助理支持流式 Markdown、列表、表格与代码块。反向代理应关闭对 `/api/assistant` 的响应缓冲，以便逐段显示。仅在模型完成且服务端保存成功后，回答才会出现在历史中。
+助理支持流式 Markdown、列表、表格与代码块。反向代理应关闭对 `/api/assistant` 的响应缓冲，以便逐段显示。生成时按 Esc 或点击方形按钮可停止，服务端保存已收到的片段，后续推理排除未完成的回答。修改旧问题或重新回答会保留原版本，用提问下的箭头切换。版本共享长期记忆和已执行的操作，切换版本不会撤销高驰写入。
 
-打开已配置的助理时，浏览器默认请求定位，首次需用户授权。需要 HTTPS 或 localhost。经纬度在浏览器端取至小数点后一位，再由 Rust 服务经 HTTPS 查询 [Open-Meteo](https://open-meteo.com/) 的当前天气和 8 小时逐小时预报。服务端以内存缓存天气，20 分钟后失效。助理页在前台约每 15 分钟自动更新，提问默认附上天气引用和浏览器的 UTC 偏移，服务端据此计算当前当地日期与时间。拒绝定位或天气超时仍可使用对话。点击输入框里的天气按钮可关闭自动天气，选择保存在当前浏览器。模型收到天气，不接收定位坐标。回答中提到的天气会随对话保存。部署时请遵循 [Open-Meteo 使用条款](https://open-meteo.com/en/terms)。
+助理可以在 `code_eval` 中发布可复用的 JavaScript 模块。例如，告诉助理「把分秒配速计算保存为模块，测试零距离和进位」，后续可以直接要求「调用上次的配速模块分析最近三次跑步」。代码库显示源码、版本、测试和引用次数。每次成功的交互计算中加载的每个模块计一次，包含间接导入，发布测试不计入。
+
+发布时提交 `module` 和空的 `code`。例如以下请求会创建一个模块。
+
+```json
+{
+  "module": {
+    "name": "pace",
+    "description": "secondsPerKm(km, seconds) 返回每公里秒数，距离无效时返回 null",
+    "source": "export function secondsPerKm(km, seconds) {return km > 0 ? seconds / km : null}",
+    "test": "return lib.secondsPerKm(5, 1500) === 300 && lib.secondsPerKm(0, 20) === null"
+  },
+  "code": ""
+}
+```
+
+在交互代码里也可以通过 `export default library.save({name, description, source, test})` 提交相同的模块。服务端验证并写入后，聊天里会显示可点击的入库回执。需要恢复已有模块时，可以向已登录的 `POST /api/assistant/modules` 提交上例中 `module` 对象的内容，携带与其他 Web API 一致的 `X-OneHealth: 1` 请求头。该接口执行相同的测试和版本检查，不调用模型。
+
+测试在无真实健康数据的离线环境中执行，必须调用导出函数并返回 `true`。测试由助理编写，不能保证算法的准确性。更新时需传入现有的 `module.version`，保留原有函数名。完成对话后，模块随 `conversation.json` 持久化，所有对话分支共用一份。取消生成不会提交本轮对模块的改动。
+
+交互式 `code_eval` 使用 ES 模块，支持顶层静态 `import` 和 `await`。用 `export default` 输出一个可序列化为 JSON 的结果。旧脚本仍可用顶层 `return`，同一段代码中只选一种结果写法。模块测试、监控和研究回测继续用 `return` 函数体。
+
+助理统一从自动生成的 `index.js` 查找模块，索引包含名称、版本、用途、导出函数和源码里的 JSDoc。每次执行都从当前版本生成索引，读取目录不会运行模块代码。示例使用原生 JavaScript 正则筛选条目。
+
+```js
+import { modules } from "./index.js";
+const entry = modules.find(m => /配速|secondsPerKm/i.test(JSON.stringify(m)));
+const lib = await entry?.load();
+export default lib?.secondsPerKm(5, 1500) ?? null;
+```
+
+交互式 `code_eval` 提供只读的 Node.js 风格 `fs`，支持 `import fs from "node:fs"` 和 `import { readFile } from "node:fs/promises"`。兼容省略 `node:` 前缀的写法和旧脚本对这两个模块的 `require` 调用。使用 `fs.readdirSync(".")` 列目录，使用 `fs.readFileSync("index.js", "utf8")` 或 `await fs.promises.readFile("./pace.js", "utf8")` 读取文本。支持同步、回调和 Promise 形式的 readFile、readdir、stat，以及 existsSync。省略编码返回带 UTF-8 toString 的 Uint8Array。此接口仅提供内存中的代码库快照，路径相对于库根目录，禁止绝对路径和上级目录。没有写入或删除方法。模块变更仍通过发布测试。旧的 `import("lib/pace")` 继续可用。后台监控和研究回测使用各自的独立代码。
+
+打开已配置的助理时，浏览器默认请求定位，首次需用户授权。需要 HTTPS 或 localhost。经纬度在浏览器端取至小数点后一位，再由 Rust 服务经 HTTPS 查询 [Open-Meteo](https://open-meteo.com/) 的当前天气和 8 小时逐小时预报。服务端以内存缓存天气，20 分钟后失效。助理页在前台约每 15 分钟自动更新，提问默认附上天气引用和浏览器的 UTC 偏移，服务端据此计算当前当地日期与时间。拒绝定位或天气超时仍可使用对话。定位失败时使用当前浏览器上次成功定位的粗略坐标重新查询，并标记来源。点击天气按钮可输入城市或含城市名的地址，固定城市后一直使用它，直到切换回自动定位。关闭自动天气会清除保存的位置和城市。在提问中直接写城市或含市名的地址即可按城市查询。定位成功时，服务端使用内置的 [GeoNames 城市表](https://www.geonames.org/export/)（cities15000，已筛选、取整和本地化，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）显示 35 公里内最近的收录城市，仅作位置提示。未匹配到城市仍按定位点查询。模型可按需调用 weather 工具，明确指定的地点优先。浏览器定位坐标不会传给模型，写进提问的地址会随问题发送。工具返回的天气随对话保存。每轮用户消息附带浏览器所在时区的当地日期和时间，精确到分钟。助理用 `code_eval` 中原生的 JavaScript `Date` 读取当前时间、计算日期和星期。使用本轮浏览器的 UTC 偏移，跨夏令时的历史时刻不自动换算。工具面板展示有缓存统计的已保存回答中，缓存命中输入词元占已统计输入词元的比例。部署时请遵循 [Open-Meteo 使用条款](https://open-meteo.com/en/terms)。
 
 助理使用 [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/) 的 deepseek-flash。提问会发送问题、部分对话、长期记忆、摘要、监控名称和所调用工具的结果，结果可能包含健康数据。可在消息下展开计算详情。对话摘要、工具调用和自动修复可能产生额外 API 费用。
 
@@ -144,7 +179,7 @@ cargo test --locked
 
 ## 今日训练
 
-在个人助理输入栏点击「今日训练」，可补充今天的体感和可用时间，发送后助理读取最近 28 天内最多 3 次跑步复盘、此前 28 天的睡眠、静息心率与 HRV 中位数（至少 14 天有效记录才作为基线，否则仅提供有效天数和样本中位数供参考），以及近 7 天的睡眠、HRV、静息心率、恢复估算、已完成训练和高驰当天日历。这些查询结果会发送给 DeepSeek。即使界面正在查看历史日期，训练草案也只针对服务器时区的今天，请让服务器与高驰账户使用相同时区。数据缺失时可补充个人感受。建议休息时无需写入。
+在个人助理中直接询问今天如何训练，可补充今天的体感和可用时间，发送后助理读取最近 28 天内最多 3 次跑步复盘、此前 28 天的睡眠、静息心率与 HRV 中位数（至少 14 天有效记录才作为基线，否则仅提供有效天数和样本中位数供参考），以及近 7 天的睡眠、HRV、静息心率、恢复估算、已完成训练和高驰当天日历。这些查询结果会发送给 DeepSeek。即使界面正在查看历史日期，训练草案也只针对服务器时区的今天，请让服务器与高驰账户使用相同时区。数据缺失时可补充个人感受。建议休息时无需写入。
 
 助理使用 code_eval 提交单次跑步、骑行或越野跑草案。可在对话中查看课程、分段、强度和理由。点击「检查今日日历」后核对已有安排，在 5 分钟内确认才会通过高驰 MCP 的 createScheduledWorkout 新增今天的课程。不会修改已有训练、创建多周计划或直接操作手表。高驰接收日期、运动类型、名称、说明和分段。
 
@@ -154,7 +189,7 @@ cargo test --locked
 
 「个人助理 → 研究」显示下一次高驰跑步配速（秒/公里）和下一次 Apple Watch 睡眠时长（小时）的预测。按服务器本地时间排除当天及未来日期。跑步每天取 3 至 15 公里范围中最长一次，排除每公里少于 120 秒或超过 1200 秒的记录。预测不区分路线或训练意图，不能当作训练目标或医疗判断。
 
-- 每分钟在本机检查数据。初始基准为最近 5 次中位数。积累 14 个有效日期后显示预测，38 个后可提交研究。对话中用唯一的 code_eval 工具提交 research.target 和 research.hypothesis，顶层 code 只收到过去 14 次的 data.values 和基准 data.base。一般查询可将 data.research 中已启用的结果与 data.monitors 组合。
+- 每分钟在本机检查数据。初始基准为最近 5 次中位数。积累 14 个有效日期后显示预测，38 个后可提交研究。对话中用 code_eval 工具提交 research.target 和 research.hypothesis，顶层 code 只收到过去 14 次的 data.values 和基准 data.base。一般查询可将 data.research 中已启用的结果与 data.monitors 组合。
 - Rust 检查合成输入、重复计算、范围和资源限制。每个样本用独立进程预测。按时间先比较 16 条开发样本，达标后才打开末 8 条留出样本。两段平均绝对误差都需比现用算法和基准降低超过 5%。打开留出集后须满 8 个新日期再试。门槛属于工程选择，样本少，且对话可能看过历史记录，不能据此断言未来有效。
 - 升级后每 8 个新增日期复核一次，误差比旧版与基准中较好的高出 10% 以上或运行失败时回退。研究页可查看最近 30 条实验和源码、手动回退上一版。启用和自动回退消息进入原对话。OH_DATA/research.json 为明文，请一并保护。
 - 每周自动研究默认关闭。启用后，服务运行、有密钥且样本充足时，每 7 个自然日最多发起一次 DeepSeek 请求，包括首次检查和失败请求。发送预测任务、现用代码和最近最多 3 个候选代码及开发集误差，无原始样本表。代码可能包含模型写入的个人信息。对话提问及已有的监控修复独立计费。关闭开关不取消已经发出的请求。
@@ -168,7 +203,7 @@ OneHealth 项目代码使用 [MIT 许可证](LICENSE)。随附 React 发行文�
 
 已导入的 Apple 健康 ZIP、XML 和快捷指令 JSON 会在首次升级时于后台建立心率索引。新导入自动追加，按服务端本地日组织，同一毫秒的样本去重。只有来自 Apple Watch 的心率会进入索引。旧资料库若只保留日均数据，需要重新导入原始导出包。登录 Web 后可通过 `GET /api/heart-rate/YYYY-MM-DD` 读取该日的 Unix 毫秒时间戳和 bpm，需附带 `X-OneHealth: 1`。
 
-内置助理仍使用单一工具 `code_eval`。传入 `heartRateDay` 可查询 `data.heartRate`，传入高驰训练的 `trackStart` 可查询 `data.track.points` 和 `data.track.columns`。两项均按 offset 分页，每页最多 12000 个点。首次获取 FIT 可能消耗高驰下载额度。工具在本地计算，返回结果会传给 DeepSeek 并进入对话历史。没有采样的时间段不能当作零值。
+内置助理通过 `code_eval` 查询健康和运动数据，通过 `weather` 查询天气。传入 `heartRateDay` 可查询 `data.heartRate`，传入高驰训练的 `trackStart` 可查询 `data.track.points` 和 `data.track.columns`。两项均按 offset 分页，每页最多 12000 个点。首次获取 FIT 可能消耗高驰下载额度。工具在本地计算，返回结果会传给 DeepSeek 并进入对话历史。没有采样的时间段不能当作零值。
 
 外部 MCP 需在数据中心独立勾选明细权限。原有共享设置不自动获得明细访问权限。新增工具包括 `heart_rate`、`sleep_stages`、`training_load` 和 `workout_samples`。前三个传入本地日期 day，最后一个传入 workouts 返回的 start 原值，只读本地分圈和已缓存的 FIT。心率和 FIT 点可用 offset、limit 分页，默认 200 个点，最多 500 个点，samples.next 为下一页偏移。GPS 相对轨迹另行授权，未授权时移除东西和南北位置两列。共享期限按本地日期执行，训练按开始日、睡眠按所属日计算。
 

@@ -1,6 +1,8 @@
-import {Markdown,Weather,readAnswer,useWeather} from "./AssistantUI.js";
+import {CodeBlock} from "./CodeBlock.js";
+import {Markdown} from "./Markdown.js";
+import {Weather,readAnswer,useWeather} from "./AssistantUI.js";
 import { Center, TrainingDetail, TrainingPlot } from "./Center.js";
-import { useState, useEffect, useRef, Fragment } from "./react.js";
+import { useState, useEffect, useLayoutEffect, useRef, Fragment } from "./react.js";
 import { createRoot } from "./react.js";
 import {
   LayoutDashboard,
@@ -14,7 +16,7 @@ import {
   HeartPulse,
   RefreshCw,
   ShieldCheck,
-  Plus, ArrowUp,
+  ArrowUp,
   LockKeyhole,
   Database,
   CalendarDays,
@@ -53,8 +55,8 @@ type Data = {
   assistant: boolean;
 };
 
-const nav = ["健康概览", "健康指标", "训练记录", "个人助理", "数据中心"];
-const icons = [LayoutDashboard, Activity, Runner, Orbit, Settings2];
+const nav = ["健康概览", "健康指标", "训练记录", "个人助理", "数据中心", "代码与记忆"];
+const icons = [LayoutDashboard, Activity, Runner, Orbit, Settings2, Database];
 const metrics = ["睡眠", "静息心率", "HRV", "步数"];
 const symbols = [Moon, HeartPulse, Activity, Footprints];
 const colors = ["#635bd6", "#d95b49", "#088277", "#3872d6"];
@@ -472,7 +474,7 @@ function segmentText(s:Segment):string{
   const [kind,target,value,mode,a,b]=s as number[];
   const duration=target===2?(value%60===0?value/60+" 分钟":value+" 秒"):target===3?"爬升 "+value+" 米":value+" 米";
   const format=(v:number)=>mode===2?Math.floor(v/60)+"′"+String(v%60).padStart(2,"0")+"″":String(v);
-  const intensity=mode?["","心率","配速","","功率"][mode]+(b==null?" Z"+a:" "+format(a)+(a===b?"":"–"+format(b))+({1:" bpm",2:"/km",4:" W"}[mode])):"不设强度";
+  const intensity=mode?["","心率","配速","","功率"][mode]+(b==null?"第 "+a+" 区":" "+format(a)+(a===b?"":"–"+format(b))+({1:" bpm",2:"/km",4:" W"}[mode])):"不设强度";
   return ["","热身","训练","恢复","冷身"][kind]+" · "+duration+" · "+intensity
 }
 function TodayCard({item,save,blocked,today}:{today:string;item:TrainingDraft;save:(v:Exchange[])=>void;blocked:boolean}){
@@ -498,7 +500,8 @@ function TodayCard({item,save,blocked,today}:{today:string;item:TrainingDraft;sa
     <ol>{d.sections.map((s,i)=><li key={i}>{segmentText(s)}</li>)}</ol>
     <div className="rationale"><Markdown text={d.reason}/></div>
     {active&&review&&<div className="calendar-review"><strong>写入前核对</strong><p>{review.calendar}</p><small>仅向高驰发送今天的日期、项目、名称、课程说明和分段。确认有效期 5 分钟。</small></div>}
-    {!active&&item.message&&<p>{item.message}</p>}
+    {item.state==="sent"&&<p>如需调整或删除，请在高驰 App 中操作。</p>}
+    {item.state==="unknown"&&<p>尚未确认写入，请先核对高驰日历，避免重复提交。</p>}
     {active&&<div className="agent-tabs">
       <button disabled={blocked||!!working} onClick={()=>act(review?"confirm":"review")}>{working==="review"?"正在核对…":working==="confirm"?"正在提交…":review?"确认写入今天的高驰日历":"检查今日日历"}</button>
       <button disabled={blocked||!!working} onClick={()=>act("discard")}>放弃草案</button>
@@ -507,19 +510,74 @@ function TodayCard({item,save,blocked,today}:{today:string;item:TrainingDraft;sa
   </article>
 }
 type Exchange = {
+  local?:boolean;context?:{parent?:number;stopped?:boolean;place?:string;usage?:{cached:number;measured:number};clock:string;temperature:number|null};
   at: string;
   question: string;
   answer: string;
-  calculations: ({code:string; result:unknown}&Partial<TrainingDraft>)[];
+  calculations: ({tool?:string;module?:string;imports?:string[];origins?:string[];code:string; result:unknown}&Partial<TrainingDraft>)[];
 };
-function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshControl,today}: {
-  dateControl: JSX.Element; refreshControl: JSX.Element; today:string;
+type Modules=Record<string,{
+  description:string;source:string;test:string;version:number;exports:string[];
+  updated:string;lastUsed:string|null;uses:number;
+}>;
+function CodeShelf({modules,selected,suggest}:{modules:Modules;selected:string;suggest:(text:string)=>void}){
+  const [query,search]=useState("");
+  const entries=Object.entries(modules).sort((a,b)=>b[1].updated.localeCompare(a[1].updated));
+  const rows=entries.filter(([name,m])=>[name,m.description,...m.exports].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  useLayoutEffect(()=>{
+    if(selected)document.getElementById("module-"+selected)?.scrollIntoView({block:"nearest"});
+  },[selected]);
+  const create=()=>suggest("请把以下计算整理成可复用的 JavaScript 模块，验证后保存到代码库：");
+  return <div className="code-shelf">
+    <div className="shelf-intro">
+      <div><h3>可复用模块 <small>{entries.length}</small></h3>
+        <p>助理可以在新对话中导入这些函数，使用最新数据重新计算。</p></div>
+      <button onClick={create}>请助理创建 <ArrowUpRight/></button>
+    </div>
+    {entries.length>3&&<input type="search" aria-label="搜索模块" placeholder="搜索名称、用途或函数" value={query} onChange={e=>search(e.target.value)}/>}
+    {!entries.length?<div className="module-example">
+      <span aria-hidden="true">&lt;/&gt;</span>
+      <h3>还没有保存的模块</h3>
+      <p>试试让助理把常用的计算方法保存下来。临时查询只保留在对话里。</p>
+      <button onClick={()=>suggest("请写一个配速计算模块，输入距离（公里）和时长（秒），返回每公里分秒配速。测试零距离、跨分钟进位等情况，保存到代码库，再用它计算 5 公里 28 分钟的配速。")}>用配速计算试一试 <ArrowUpRight/></button>
+    </div>:!rows.length?<p className="shelf-empty">没有找到匹配的模块</p>:rows.map(([name,m])=>{
+      const path="lib/"+name,statement='import { modules } from "./index.js";\nconst lib = await modules.find(m => m.name === "'+name+'").load();\nexport default Object.keys(lib);';
+      return <details key={name} id={"module-"+name} className="code-item" open={selected===name||undefined}>
+        <summary>
+          <div className="code-meta"><b>{path}</b><span>v{m.version}</span><span>{m.uses?"引用 "+m.uses+" 次":"尚未引用"}</span></div>
+          <strong>{m.description}</strong>
+          <div className="export-list">{m.exports.map(x=><code key={x}>{x}</code>)}</div>
+        </summary>
+        <div className="source-bar"><span>更新于 {new Date(m.updated).toLocaleDateString("zh-CN")}{m.lastUsed&&" · 最近引用 "+new Date(m.lastUsed).toLocaleDateString("zh-CN")}</span>
+          <button onClick={()=>suggest("请导入 "+path+"，用它来")}>在对话中使用 <ArrowUpRight/></button></div>
+        <CodeBlock label="导入方式" text={statement}/>
+        <CodeBlock label={name+".js"} text={m.source}/>
+        <div className="source-bar"><button onClick={()=>suggest("请先读取 "+path+" 的源码和测试，保留原接口，补充回归测试并改进以下内容：")}>请助理改进 <ArrowUpRight/></button></div>
+        <details><summary>查看发布时的测试</summary><CodeBlock text={m.test}/></details>
+      </details>
+    })}
+  </div>
+}
+
+function Library({panel,setPanel,children}:{panel:string;setPanel:(v:string)=>void;children:React.ReactNode}){
+  return <section className="library-frame">
+    <div className="library-tabs">
+      {Object.entries({code:"代码库",tools:"监控",lab:"研究",memory:"记忆"}).map(([key,text])=>
+        <button key={key} aria-pressed={panel===key} onClick={()=>setPanel(key)}>{text}</button>)}
+    </div>
+    <div key={panel} className="library-body">{children}</div>
+  </section>
+}
+
+function Assistant({visible,d,draft,edit,panel,setPanel}: {
   panel:string;setPanel:(p:string)=>void;
-  visible:boolean; d:Data; day:string; draft:string; edit:(text:string)=>void
+  visible:boolean; d:Data; draft:string; edit:(text:string)=>void
 }) {
   const [memory,setMemory]=useState<{memories:string[];digest:string;covered:number}>({memories:[],digest:"",covered:0}),
     [serverDay,setServerDay]=useState(""),
-    weather=useWeather(visible&&d.assistant),
+    [modules,setModules]=useState<Modules>({}),
+    [selectedModule,selectModule]=useState(""),
+    weather=useWeather(visible&&!panel&&d.assistant),
     [partial,setPartial]=useState(""),
     [stage,setStage]=useState(""),
     [lab,setLab]=useState<Lab|null>(null),
@@ -530,8 +588,21 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
     [busy, wait] = useState(false),
     [error, fail] = useState(""),
     [offline, setOffline] = useState(false);
+  const [leaf,selectLeaf]=useState<number|null>(null);
+  const [editing,setEditing]=useState<{index:number;text:string}|null>(null);
+  const [sending,setSending]=useState({text:"",parent:0,at:"",clock:""});
+  const [stopping,setStopping]=useState(false);
+  const active=useRef<{id:string;controller:AbortController;started:boolean}|null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
+  const [showLatest,setShowLatest]=useState(false);
+  const [copied,setCopied]=useState("");
+  const copyText=async(id:string,text:string)=>{
+    try{
+      await navigator.clipboard.writeText(text);setCopied(id);
+      setTimeout(()=>setCopied(old=>old===id?"":old),1600);
+    }catch{fail("浏览器未允许复制，请选中文字后复制。")}
+  };
   const follow = useRef(true);
   useEffect(() => {
     if (!visible || busy) return;
@@ -547,7 +618,7 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
         if (!res.ok) throw Error();
         const data = await res.json();
         if (abort.signal.aborted) return;
-        setServerDay(data.today);
+        setServerDay(data.today);setModules(data.modules??{});
         save(old=>old.length===data.history.length&&old.every((h,i)=>h.calculations.every((c,j)=>c.state===data.history[i].calculations[j]?.state))?old:data.history);
         setMemory({memories:data.memories,digest:data.digest,covered:data.covered});
         const monitors=await fetch("/api/monitors",{headers:{"X-OneHealth":"1"},signal:abort.signal});
@@ -568,18 +639,24 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
     refresh();
     window.addEventListener("focus",refresh);
     return ()=>{abort.abort();clearTimeout(timer);window.removeEventListener("focus",refresh)};
-  },[visible,busy,d]);
-  useEffect(()=>{
+  },[visible,busy,d,!!panel]);
+  useLayoutEffect(()=>{
     if(!visible||!log.current)return;
-    follow.current=true;
+    follow.current=true;setShowLatest(false);
     const target=log.current;
     const resize=new ResizeObserver(()=>{if(follow.current)target.scrollTop=target.scrollHeight});
     resize.observe(target);
     return ()=>resize.disconnect();
-  },[visible]);
-  useEffect(()=>{
-    if(visible&&follow.current&&log.current)log.current.scrollTop=log.current.scrollHeight;
-  },[visible,busy,pending,history,partial,stage]);
+  },[visible,!!panel]);
+  // Settle streaming and completed turns before paint. Never drag a reader back down.
+  useLayoutEffect(()=>{
+    const el=log.current;
+    if(!visible||!el)return;
+    if(follow.current)el.scrollTop=el.scrollHeight;
+    const away=el.scrollHeight-el.clientHeight-el.scrollTop>24;
+    follow.current=!away;
+    setShowLatest(away);
+  },[visible,busy,pending,history,partial,stage,leaf]);
   const updateLab=async(change:object)=>{
     try{
       const res=await fetch("/api/research",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},body:JSON.stringify(change)});
@@ -594,90 +671,103 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
       setTools(await res.json());fail("");
     }catch{fail("无法更新监控，请检查版本和验证状态。")}
   };
-  const send=async()=>{
-    if (!ready||busy||pending||offline||!d.assistant||!draft.trim())return;
-    follow.current=true;
+  const end=leaf??history.length;
+  const parentOf=(i:number)=>Math.min(i,history[i]?.context?.parent??i);
+  const stop=async()=>{
+    const turn=active.current;
+    if(!turn||stopping)return;
+    field.current?.focus({preventScroll:true});
+    setStopping(true);
+    if(!turn.started){turn.controller.abort();return}
+    const fallback=setTimeout(()=>turn.controller.abort(),3000);
+    try{
+      const res=await fetch("/api/assistant/stop",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},body:JSON.stringify({generation:turn.id})});
+      if(!res.ok)turn.controller.abort();
+    }catch{turn.controller.abort()}
+    finally{if(active.current!==turn)clearTimeout(fallback)}
+  };
+  const send=async(index?:number,replacement?:string)=>{
+    const question=(replacement??draft).trim();
+    if (!ready||busy||pending||offline||!d.assistant||!question||active.current)return;
+    const parent=index==null?end:parentOf(index);
+    const turn={id:Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"),controller:new AbortController(),started:false};
+    active.current=turn;
+    follow.current=true;setShowLatest(false);
+    const start=new Date();
+    setSending({text:question,parent,at:start.toISOString(),clock:local(start)+" "+start.toTimeString().slice(0,5)});setStopping(false);setEditing(null);
+    if(index==null)edit("");
+    field.current?.focus({preventScroll:true});
     wait(true);fail("");open("");setPanel("");setPartial("");setStage("正在分析…");
     try {
-      if(weather.loading)setStage("正在获取本地天气…");
-      const weatherId=await weather.forQuestion();
-      setStage("正在分析…");
+      const weatherId=await weather.forQuestion(question,turn.controller.signal);
+      turn.controller.signal.throwIfAborted();
       const now=new Date();
+      turn.started=true;
       const res=await fetch("/api/assistant",{
-        method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json","Accept":"application/x-ndjson"},
-        body:JSON.stringify({question:draft.trim(),revision:history.length,selected:new URLSearchParams(location.search).has("date")?day:local(now),weather:weatherId,utcOffsetMinutes:-now.getTimezoneOffset()})
+        signal:turn.controller.signal,method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json","Accept":"application/x-ndjson"},
+        body:JSON.stringify({question,parent,generation:turn.id,revision:history.length,weather:weatherId,utcOffsetMinutes:-now.getTimezoneOffset()})
       });
-      if(!res.ok)throw Error(res.status===400?"请检查输入，不要发送密码、密钥或超长内容。":res.status===409?"对话已在其他设备更新，请确认后再发送。":
-        res.status===429?"助理正在回答上一条问题。":
-        res.status===507?"未能保存本次对话，请检查服务器存储空间。":"发送失败，请检查服务端密钥、余额及网络。");
+      if(!res.ok)throw Error("发送失败，请检查网络和服务状态。");
       const data=await readAnswer(res,(text,label)=>{setPartial(text);setStage(label)});
-      setServerDay(data.today);save(data.history);edit("");
-    }catch(e){fail(e instanceof Error?e.message:"连接失败，请重试。")}
-    finally{wait(false)}
+      setServerDay(data.today);setModules(data.modules??{});save(data.history);selectLeaf(null);
+    }catch(e){
+      if(!turn.controller.signal.aborted)fail(e instanceof Error?e.message:"连接失败，请重试。");
+      if(index!=null)setEditing({index,text:question});
+      else if(!field.current?.value)edit(question);
+    }finally{active.current=null;wait(false);setStopping(false)}
   };
-  const [popup,open]=useState("");
+  const [popup,open]=useState<""|"weather">("");
   const box=useRef<HTMLDivElement>(null);
-  const menu=panel?"tools":popup;
-  const toggle=(next:string)=>{
+  const menu=popup;
+  const toggle=(next:"weather")=>{
     if(panel)setPanel("");
     open(menu===next?"":next);
   };
   useEffect(()=>{
+    if(panel!=="code")selectModule("");
     if(!visible){open("");return}
-    if(panel&&popup)open("");
+    if(panel){open("");return}
     if(!menu)return;
     const dismiss=(e:Event)=>{
       if(e instanceof KeyboardEvent?e.key==="Escape":!box.current?.contains(e.target as Node)){
         open("");if(panel)setPanel("");
       }
     };
-    document.addEventListener("click",dismiss);
+    document.addEventListener("pointerdown",dismiss,true);
+    document.addEventListener("focusin",dismiss,true);
     document.addEventListener("keydown",dismiss);
-    return ()=>{document.removeEventListener("click",dismiss);document.removeEventListener("keydown",dismiss)};
+    return ()=>{document.removeEventListener("pointerdown",dismiss,true);document.removeEventListener("focusin",dismiss,true);document.removeEventListener("keydown",dismiss)};
   },[visible,menu,panel,setPanel]);
+  const closeMenu=()=>{open("");if(panel)setPanel("")};
+  const suggest=(text:string)=>{
+    edit(draft.trim()?draft+"\n"+text:text);
+    closeMenu();
+    requestAnimationFrame(()=>field.current?.focus({preventScroll:true}));
+  };
   if(!visible)return null;
+  const path:number[]=[];
+  for(let n=busy?sending.parent:end;n>0;n=parentOf(n-1))path.push(n-1);
+  path.reverse();
+  const children=new Map<number,number[]>();
+  history.forEach((_,i)=>{const parent=parentOf(i);if(!children.has(parent))children.set(parent,[]);children.get(parent)!.push(i)});
+  // The new exchange is appended at this same index when the server saves it.
+  if(busy){
+    path.push(history.length);
+    children.set(sending.parent,[...(children.get(sending.parent)??[]),history.length]);
+  }
+  const switchTo=(i:number)=>{
+    setEditing(null);follow.current=false;
+    let n=i+1;
+    while(children.has(n))n=children.get(n)!.at(-1)!+1;
+    selectLeaf(n===history.length?null:n);
+  };
+  const usage=history.reduce((total,h)=>{const u=h.context?.usage;return {hit:total.hit+(u?.cached??0),all:total.all+(u?.measured??0)}},{hit:0,all:0});
   const greeting=ready&&!history.length&&!busy&&!pending;
-  return <div className={greeting?"chat new-chat":"chat"} role="region" aria-label="个人助理">
-    <div className="messages" ref={log} role="log" aria-live="polite"
-      onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<80}}>
-      {!ready&&!offline&&<p>正在读取对话…</p>}
-      {greeting&&<div className="greeting">
-        <h2>今天想聊点什么？</h2>
-        {Object.keys(tools).length>0&&<div className="quick-stats">
-          {Object.entries(tools).slice(0,2).map(([k,t])=><button key={k} onClick={()=>setPanel("tools")}>
-            <small>{t.spec.days} 天{t.spec.metric}{operations[t.spec.op]}</small>
-            <b>{t.failed?"待修复":t.current.value==null?"暂无记录":t.current.value+" "+t.current.unit}</b>
-          </button>)}
-        </div>}
-      </div>}
-      {history.map((h,i)=><Fragment key={h.at}>
-        {(i===0||local(new Date(h.at))!==local(new Date(history[i-1].at)))&&
-          <small className="chat-date">{local(new Date(h.at))}</small>}
-        {h.question&&<div className="msg user">{h.question}</div>}
-        <div className="reply">
-          <div className="author" title={new Date(h.at).toLocaleString("zh-CN")}><Orbit/></div><div className="answer-body">{!h.question&&<strong>研究动态</strong>}
-          {h.calculations.length>0&&<details><summary>工具调用 · {h.calculations.length} 次</summary>
-            {h.calculations.map((c,n)=><div key={n}><small>code_eval · {n+1}</small><pre>{c.code}</pre><small>{c.draft?"本地草案状态":"返回给 DeepSeek 的结果"}</small><pre>{JSON.stringify(c.result,null,2)}</pre></div>)}
-          </details>}
-          {h.calculations.some(c=>c.draft)?h.calculations.map(c=>c.draft&&<TodayCard today={serverDay} key={c.id} item={c as TrainingDraft} save={save} blocked={busy||pending||offline}/>):<Markdown text={h.answer}/>}</div>
-        </div>
-      </Fragment>)}
-      {busy&&<div className="msg user">{draft}</div>}
-      {busy&&partial?<div className="reply streaming"><div className="author"><Orbit/></div><div className="answer-body"><Markdown text={partial}/></div></div>:(pending||busy)&&<div className="thinking"><Orbit/>{busy?stage:"正在分析…"}</div>}
-    </div>
-    <div className="composer">
-      {!d.assistant&&<p className="warning">请在服务端 .env 设置 DEEPSEEK_API_KEY 并重启。</p>}
-      {offline&&<p role="alert">暂时无法读取对话，正在重连…</p>}
+  if(panel)return <Library panel={panel} setPanel={setPanel}>
       {error&&<p role="alert">{error}</p>}
-      <div className="input-wrap" ref={box}>
-        {menu==="tools"&&(<div className="agent-panel composer-flyout">
-      <div className="agent-tabs">
-        <button aria-expanded={panel==="tools"} onClick={()=>setPanel(panel==="tools"?"":"tools")}><Activity/>监控 · {Object.keys(tools).length}</button>
-        <button aria-expanded={panel==="memory"} onClick={()=>setPanel(panel==="memory"?"":"memory")}><Database/>记忆 · {memory.memories.length}</button>
-        <button aria-expanded={panel==="lab"} onClick={()=>setPanel(panel==="lab"?"":"lab")}><Orbit/>研究</button>
-        {memory.covered>0&&<small>已压缩 {memory.covered} 轮</small>}
-      </div>
-      {!panel&&<p className="tool-note">DeepSeek 接收问题、记忆、部分历史和工具结果。对话保存在服务器。首次读取高驰 FIT 会使用下载额度。</p>}
+      {!ready&&<p role="status">{offline?"读取失败，正在重试…":"正在读取助理资料…"}</p>}
+      {ready&&panel==="code"&&<CodeShelf modules={modules} selected={selectedModule} suggest={suggest}/>}
+      {ready&&<>
       {panel==="lab"&&<div className="agent-info lab">
         {!lab?<p>正在读取研究记录…</p>:<>
           <div className="lab-head"><strong>每周自动研究</strong>
@@ -689,9 +779,9 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
             return <details key={key}>
               <summary>{name} · v{t.active.version}　{t.predicted==null?"样本不足":run?Math.floor(Math.round(t.predicted)/60)+"′"+String(Math.round(t.predicted)%60).padStart(2,"0")+"″ / 公里":t.predicted.toFixed(1)+" 小时"}</summary>
               <p>预测下一次有效记录 · {t.samples} 天{t.latest&&" · 截至 "+t.latest}{run&&" · 每日取 3–15 公里中最长一次"}</p>
-              <p>{t.active.hypothesis}</p><pre>{t.active.code}</pre>
+              <p>{t.active.hypothesis}</p><CodeBlock text={t.active.code}/>
               <div className="agent-tabs">
-                {t.samples<38?<span>回测还需 {38-t.samples} 个有效日期</span>:t.fresh<8?<span>下一轮还需 {8-t.fresh} 个新观测</span>:<button onClick={()=>{edit("请用 research 参数改进 "+key+" 预测，先查看当前版本并提出假设，再回测并解释结果。");field.current?.focus()}}>请助理研究</button>}
+                {t.samples<38?<span>回测还需 {38-t.samples} 个有效日期</span>:t.fresh<8?<span>下一轮还需 {8-t.fresh} 个新观测</span>:<button onClick={()=>{suggest("请用 research 参数改进 "+key+" 预测，先查看当前版本并提出假设，再回测并解释结果。")}}>请助理研究</button>}
                 {t.previous&&<button onClick={()=>updateLab({target:key,version:t.active.version})}>回退至 v{t.previous.version}</button>}
               </div>
               {t.trials.map((a,i)=><details key={i}>
@@ -699,48 +789,124 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
                 <p>{a.hypothesis}</p>
                 {a.from&&<p>{a.from} 至 {a.to} · 平均绝对误差（{unit}）</p>}
                 {([a.dev,a.test,a.live]).map((row,j)=>row&&<p key={j}>{["开发 16 条","留出 8 条","新增 8 条"][j]} · {j===2?"当前":"候选"} {row[0].toFixed(2)} · 对照 {row[1].toFixed(2)} · 基准 {row[2].toFixed(2)}</p>)}
-                {a.code&&<pre>{a.code}</pre>}
+                {a.code&&<CodeBlock text={a.code}/>}
               </details>)}
             </details>
           })}
           <p>两轮误差都比现用版本和基准降低 5% 以上才启用。回测不保证未来表现，预测值不作为训练目标。</p>
         </>}
       </div>}
-      {panel==="memory"&&<div className="agent-info">
-        <p>输入「记住：我的目标是半马」，助理会在后续回答时参考。移除记忆后不再引用此前对话，原文保留。</p>
-        {memory.memories.map(m=><div key={m} className="memo"><span>{m}</span><button disabled={busy||pending} onClick={()=>{edit("忘记："+m);field.current?.focus()}}>填写移除指令</button></div>)}
-        {memory.digest&&<details><summary>查看早期对话摘要</summary><div className="msg">{memory.digest}</div></details>}
+      {panel==="memory"&&<div className="memory-shelf">
+        <div className="memory-title"><h3>长期记忆 · {memory.memories.length}</h3><button disabled={busy||pending||!!draft.trim()} onClick={()=>suggest("记住：")}>添加记忆</button></div>
+        <p className="shelf-note">你明确要求记住的内容，助理会在后续对话中参考。{draft.trim()&&"请先处理输入框中的草稿，再填写记忆指令。"}</p>
+        {memory.memories.length===0&&<p className="shelf-empty">还没有长期记忆。试着告诉助理「记住：我的目标是半马」。</p>}
+        {memory.memories.map(m=><div key={m} className="memo"><span>{m}</span><button disabled={busy||pending||!!draft.trim()} onClick={()=>suggest("忘记："+m)}>填写移除指令</button></div>)}
+        {memory.memories.length>0&&<p className="shelf-note">发送移除指令后，助理会重置摘要并停止引用此前对话，原文仍保留。</p>}
+        <h3>对话摘要{memory.covered>0?" · 已压缩 "+memory.covered+" 轮":""}</h3>
+        <p className="shelf-note">助理自动整理的历史上下文，可能有遗漏。</p>
+        {memory.digest?<div className="memory-digest"><Markdown text={memory.digest}/></div>:<p className="shelf-empty">尚未生成摘要</p>}
       </div>}
       {panel==="tools"&&<div className="agent-info">
         <p>数据更新后自动复算。工具先通过模拟样本与历史窗口检查，失败时优先回退。验证只检查计算是否一致。</p>
-        {!Object.keys(tools).length&&<button className="suggest" onClick={()=>{edit("请持续监控我近 7 天的总跑量，并与前 7 天比较。");field.current?.focus()}}>试试监控每周跑量 <ArrowUpRight/></button>}
+        {!Object.keys(tools).length&&<button className="suggest" onClick={()=>{suggest("请持续监控我近 7 天的总跑量，并与前 7 天比较。")}}>试试监控每周跑量 <ArrowUpRight/></button>}
         {Object.entries(tools).map(([key,t])=><details key={key}>
           <summary>{t.spec.days} 天 · {t.spec.metric} {operations[t.spec.op]}　{t.failed?"待修复":t.current.value==null?"样本不足":t.current.value+" "+t.current.unit}</summary>
           <p>版本 {t.version} · {new Date(t.checked).toLocaleString("zh-CN")} · {t.failed?"验证失败，暂停使用":"验证通过"}</p>
           {!t.failed&&<p>有效 {t.current.samples} 天 · 前一期 {t.prior.value??"—"} {t.current.unit}</p>}
-          <pre>{t.code}</pre>
+          <CodeBlock text={t.code}/>
           <div className="agent-tabs">
-            <button onClick={()=>{edit("请检查并改进监控工具 "+key+" 的实现，重新验证后说明变化。");field.current?.focus()}}>请助理改进</button>
+            <button onClick={()=>{suggest("请检查并改进监控工具 "+key+" 的实现，重新验证后说明变化。")}}>请助理改进</button>
             {t.previous&&<button onClick={()=>changeTool(key,"rollback")}>回退版本</button>}
             <button onClick={()=>changeTool(key,"stop")}>停止监控</button>
           </div>
         </details>)}
       </div>}
-    </div>)}
-        {menu==="date"&&<div className="composer-flyout date-flyout">{dateControl}{refreshControl}</div>}
-        <textarea ref={field} rows={1} onFocus={()=>{open("");if(panel)setPanel("")}} aria-label="输入问题" maxLength={2000} disabled={busy} value={busy?"":draft}
+      <details className="library-about"><summary>数据使用与缓存</summary><p>DeepSeek 接收问题、记忆、部分历史和工具结果。对话保存在服务器。助理代码可以读取健康数据并向外部网站发送请求，展开工具调用可查看访问站点。首次读取高驰 FIT 会使用下载额度。{usage.all>0&&<> 已统计的输入缓存命中率为 {(100*usage.hit/usage.all).toFixed(1)}%。</>}</p></details>
+      </>}
+    </Library>
+  return <div className={greeting?"chat new-chat":"chat"} role="region" aria-label="个人助理">
+    <div className="messages" data-away={showLatest} ref={log} role="log" aria-live="polite"
+      onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<=24;setShowLatest(!follow.current)}}>
+      {!ready&&!offline&&<p>正在读取对话…</p>}
+      {greeting&&<div className="greeting">
+        <h2>今天想聊点什么？</h2>
+        {Object.keys(tools).length>0&&<div className="quick-stats">
+          {Object.entries(tools).slice(0,2).map(([k,t])=><button key={k} onClick={()=>setPanel("tools")}>
+            <small>{t.spec.days} 天{t.spec.metric}{operations[t.spec.op]}</small>
+            <b>{t.failed?"待修复":t.current.value==null?"暂无记录":t.current.value+" "+t.current.unit}</b>
+          </button>)}
+        </div>}
+      </div>}
+      {path.map((i,j)=>{
+        const live=i===history.length;
+        const h:Exchange=live?{at:sending.at,question:sending.text,answer:partial,calculations:[],context:{clock:sending.clock,temperature:null}}:history[i];
+        const versions=children.get(live?sending.parent:parentOf(i))!,version=versions.indexOf(i);
+        const editable=!!h.question&&!h.local;
+        return <Fragment key={i}>
+        {(j===0||local(new Date(h.at))!==local(new Date(history[path[j-1]].at)))&&
+          <small className="chat-date">{local(new Date(h.at))}</small>}
+        {editing?.index===i?<div className="edit-turn">
+          <textarea autoFocus aria-label="修改问题" maxLength={2000} value={editing.text} onChange={e=>setEditing({index:i,text:e.target.value})} onKeyDown={e=>{
+            if(e.key==="Escape")setEditing(null);
+            if(e.key==="Escape"&&busy)stop();
+            if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){e.preventDefault();send(i,editing.text)}
+          }}/>
+          <div><small>从这里重新回答，保留原对话</small><button onClick={()=>setEditing(null)}>取消</button><button disabled={!editing.text.trim()||pending||offline} onClick={()=>send(i,editing.text)}>发送</button></div>
+        </div>:h.question&&<div className="msg user">{h.question}
+          {h.context&&<div className="message-context" aria-label="已附带的信息">
+            <time title="发送时的当地时间">{h.context.clock.slice(0,16)}</time>
+            {h.context.temperature!=null&&<span>{h.context.place||"天气"} {h.context.temperature}°C</span>}
+          </div>}
+        </div>}
+        {editing?.index!==i&&(editable||versions.length>1)&&<div className="turn-actions question-actions" data-live={live} inert={busy||pending}>
+          {versions.length>1&&<><button aria-label="上一个版本" disabled={!version} onClick={()=>switchTo(versions[version-1])}><ChevronLeft/></button><span>{version+1} / {versions.length}</span><button aria-label="下一个版本" disabled={version===versions.length-1} onClick={()=>switchTo(versions[version+1])}><ChevronRight/></button></>}
+          {editable&&<button title="修改问题" aria-label="修改问题" onClick={()=>setEditing({index:i,text:h.question})}><svg viewBox="0 0 24 24"><path d="m4 16-1 5 5-1L21 7l-4-4zM14 6l4 4"/></svg></button>}
+        </div>}
+        <div className={live?"reply streaming":"reply"}>
+          <div className="author" title={new Date(h.at).toLocaleString("zh-CN",{dateStyle:"short",timeStyle:"short"})}><Orbit/></div><div className="answer-body">{!h.question&&<strong>研究动态</strong>}
+          {h.calculations.some(c=>c.draft)?h.calculations.map(c=>c.draft&&<TodayCard today={serverDay} key={c.id} item={c as TrainingDraft} save={save} blocked={busy||pending||offline}/>):live&&!partial?<div className="thinking" role="status">{stage}</div>:<Markdown text={h.answer} streaming={live}/>}
+          {h.calculations.map((call,n)=>{
+            const name=call.module,receipt=call.result as {saved?:string;version?:number}|null;
+            if(!name||receipt?.saved!=="lib/"+name||!receipt.version||!(modules[name]?.version>=receipt.version))return null;
+            return <button key={n} className="module-receipt" onClick={()=>{selectModule(name);setPanel("code")}}>
+              <Database/> 已入库 <code>{receipt.saved}</code> v{receipt.version} <ChevronRight/>
+            </button>
+          })}
+          {h.context?.stopped&&<small>已停止生成</small>}
+          {editable&&<div className="turn-actions answer-actions">
+          {h.calculations.length>0&&<details><summary>工具调用 · {h.calculations.length} 次</summary>
+            {h.calculations.map((c,n)=>c.tool==="weather"?<div key={n}>天气查询 · {h.context?.place||"暂无结果"}</div>:<div key={n}><small>code_eval · {n+1}</small>{c.imports?.length?<p>加载模块 {c.imports.join("、")}</p>:null}{c.origins?.length?<p>已访问 {Array.from(new Set(c.origins)).join("、")}</p>:null}<CodeBlock text={c.code}/><small>{c.draft?"本地草案状态":"返回给 DeepSeek 的结果"}</small><CodeBlock lang="json" text={JSON.stringify(c.result,null,2)??"null"}/></div>)}
+          </details>}
+            <div className="answer-controls" data-live={live} inert={busy||pending}>
+            {h.answer&&!h.calculations.some(c=>c.draft)&&<button aria-label="复制回答" title="复制回答" onClick={()=>copyText(h.at,h.answer)}>
+              <svg viewBox="0 0 24 24">{copied===h.at?<path d="m5 12 4 4L19 6"/>:<><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></>}</svg>
+            </button>}
+            <button aria-label="重新回答" title="重新回答" onClick={()=>send(i,h.question)}><RefreshCw/>{h.context?.stopped?"重新回答":""}</button>
+            </div>
+          </div>}
+          </div>
+        </div>
+      </Fragment>})}
+      {pending&&!busy&&<div className="reply"><div className="author"><Orbit/></div><div className="thinking" role="status">正在分析…</div></div>}
+    </div>
+    <div className="composer">
+          {showLatest&&!menu&&!panel&&<button type="button" className="jump-latest" title="回到最新消息" aria-label="回到最新消息" onClick={()=>{follow.current=true;const el=log.current;if(el)el.scrollTop=el.scrollHeight;setShowLatest(false)}}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg></button>}
+
+      {!d.assistant&&<p className="warning">请在服务端 .env 设置 DEEPSEEK_API_KEY 并重启。</p>}
+      {offline&&<p role="alert">暂时无法读取对话，正在重连…</p>}
+      {error&&<p role="alert">{error}</p>}
+      <div className="input-wrap" ref={box}>
+        <textarea ref={field} rows={1} onClick={closeMenu} onFocus={closeMenu} aria-label="输入问题" maxLength={2000} value={draft}
           onChange={e=>edit(e.target.value)}
           onKeyDown={e=>{
+            if(e.key==="Escape"&&busy)stop();
             if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){
               e.preventDefault();send();
             }
           }} placeholder="想聊聊今天的训练、恢复或睡眠？"/>
         <div className="input-actions">
-          <button aria-label="助理工具" title="监控、记忆和研究" aria-expanded={menu==="tools"} onClick={()=>toggle("tools")}><Plus/></button>
-          <button aria-label="分析日期和刷新" title={day+" · 切换日期或刷新"} aria-expanded={menu==="date"} onClick={()=>toggle("date")}><CalendarDays/>{day===today?"今天":day.slice(5).replace("-","/")}</button>
-          <Weather weather={weather} info={menu==="weather"} show={v=>{if(panel)setPanel("");open(v?"weather":"")}}/>
-          <button type="button" className="today-action" aria-label="今日训练" title="今日训练" disabled={busy||pending||!d.assistant} onClick={()=>{edit("结合当前可用的天气和逐小时预报、最近几次跑步复盘、此前 28 天的恢复记录及有效天数、近 7 天记录和高驰今日日历，安排今天的训练。适合休息就告诉我原因，已有训练不要重复排课，否则生成一份高驰训练草案。");field.current?.focus()}}><Runner/><span>今日训练</span></button>
-          <button className="send-chat" aria-label="发送给 DeepSeek" title="发送 · Shift + Enter 换行" disabled={!ready||busy||pending||offline||!d.assistant||!draft.trim()} onClick={send}><ArrowUp/></button>
+          <Weather weather={weather} info={menu==="weather"} toggle={()=>toggle("weather")} close={closeMenu}/>
+          {busy?<button type="button" className="send-chat stop-chat" aria-label="停止生成" title="停止生成 · Esc" disabled={stopping} onClick={stop}><span/></button>:<button className="send-chat" aria-label="发送给 DeepSeek" title="发送 · Shift + Enter 换行" disabled={!ready||busy||pending||offline||!d.assistant||!draft.trim()} onClick={()=>send()}><ArrowUp/></button>}
         </div>
       </div>
 
@@ -752,8 +918,9 @@ function Assistant({visible,d,day,draft,edit,panel,setPanel,dateControl,refreshC
         </div>}
   </div>
 }
-const paths = ["/", "/metrics", "/workouts", "/assistant", "/data"];
+const paths = ["/", "/metrics", "/workouts", "/assistant", "/data", "/assistant/code"];
 const panels: Record<string,string> = {
+  code: "/assistant/code",
   tools: "/assistant/monitors",
   memory: "/assistant/memory",
   lab: "/assistant/research",
@@ -762,7 +929,7 @@ const panels: Record<string,string> = {
 function readRoute() {
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const panel = Object.keys(panels).find(k => panels[k] === path) || "";
-  const page = panel || (path === "/" && location.hash === "#assistant")
+  const page = panel ? 5 : (path === "/" && location.hash === "#assistant")
     ? 3 : path === "/workouts/detail" ? 2 : Math.max(0, paths.indexOf(path));
   const q = new URLSearchParams(location.search);
   const today = local(new Date()), date = q.get("date") || "";
@@ -785,7 +952,7 @@ function routeUrl(r:Route) {
   if (r.page < 2 && r.span !== 7) q.set("days",String(r.span));
   if (r.page === 2 && r.sport !== "全部") q.set("sport",r.sport);
   if ((r.page === 0 || r.page === 2) && r.selected) q.set("workout",r.selected);
-  const path = r.selected && (r.page===0 || r.page===2) ? "/workouts/detail" : r.page === 3 && r.panel ? panels[r.panel] : paths[r.page];
+  const path = r.selected && (r.page===0 || r.page===2) ? "/workouts/detail" : r.page === 5 && r.panel ? panels[r.panel] : paths[r.page];
   return path + (q.size ? "?" + q.toString() : "");
 }
 function useRoute() {
@@ -846,7 +1013,7 @@ function App() {
   const [locked,lock]=useState(false);
   const {route,navigate}=useRoute();
   const {page,day,metric,span,panel}=route;
-  const destination=(next:number)=>next===page&&!route.selected?route:{...route,page:next,panel:"",selected:""};
+  const destination=(next:number)=>next===page&&!route.selected?route:{...route,page:next,panel:next===5?"code":"",selected:""};
   const go=(next:number)=>navigate(destination(next));
   const date=(day:string)=>navigate({day,selected:""});
   const select=(metric:string)=>navigate({metric});
@@ -955,7 +1122,8 @@ function App() {
           OneHealth
         </div>
         <nav>
-          {nav.map((n, i) => {
+          {[0,1,2,3,5,4].map(i => {
+            const n=nav[i];
             const Icon = icons[i];
             return (
               <a
@@ -970,7 +1138,7 @@ function App() {
                 }}
               >
                 <Icon />
-                {n}
+                <span className="nav-full">{n}</span><span className="nav-short">{["概览","指标","训练","助理","数据","代码库"][i]}</span>
               </a>
             );
           })}
@@ -987,9 +1155,7 @@ function App() {
         {page!==3&&<header>
           {detail && <button className="link" onClick={backToList}><ChevronLeft/>返回</button>}
           <h1 tabIndex={-1}>{detail?"训练详情":nav[page]}</h1>
-          {!detail && page !== 4 && (
-            {dateControl}
-          )}
+          {!detail && page < 4 && dateControl}
           {refreshControl}
         </header>}
         {err && <p role="alert">{err}</p>}
@@ -1125,7 +1291,7 @@ function App() {
                 more={() => go(2)}
               />
             )}
-            <Assistant panel={panel} setPanel={panel=>navigate({panel})} visible={page===3} {...{ d, day, draft, edit, dateControl, refreshControl, today }} />
+            <Assistant panel={panel} setPanel={panel=>navigate({page:panel?5:3,panel})} visible={page===3||page===5} {...{ d, draft, edit }} />
             {page === 4 && (
               <>
                 <Center units={Object.keys(d.units)} refresh={refresh} />

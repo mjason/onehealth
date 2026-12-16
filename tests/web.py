@@ -17,6 +17,13 @@ def test():
         except u.HTTPError as e:res=e
         assert res.code==expected,(kind,res.code)
         if expected==200:assert res.read()==b'OH_OK'
+    module={'name':'unit_scale','description':'scale','source':'export const scale=x=>x*2','test':'return lib.scale(2)===4'}
+    assert json.loads(request('/api/assistant/modules',module))['saved']=='lib/unit_scale'
+    request('/api/assistant/modules',module,status=422)
+    request('/api/assistant/modules',dict(module,version=1,test='return lib.scale(3)===5'),status=422)
+    reg=json.loads(request('/api/assistant'))['modules']
+    assert reg['unit_scale']['version']==1 and reg['unit_scale']['source']==module['source']
+    assert json.loads(request('/api/assistant/modules',dict(module,version=1)))['version']==2
     request('/apple/daily',status=401)
     key=json.loads(request('/api/control/pair',{}))['key']
     assert request('/apple/daily',key=key)==b'new'

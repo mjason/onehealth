@@ -1,18 +1,21 @@
 mod access;
+mod clock;
 mod config;
 mod conversation;
 mod coros;
 mod engine;
 mod eval;
+mod fetch;
 mod gateway;
+mod library;
 mod mcp;
 mod monitor;
 mod pairing;
 mod plan;
 mod research;
 mod service;
-mod track;
 mod stream;
+mod track;
 mod weather;
 use axum::{
     Json, Router,
@@ -40,6 +43,7 @@ struct Config {
     http: reqwest::Client,
     weather: weather::Cache,
     busy: tokio::sync::Semaphore,
+    generation: std::sync::Mutex<Option<(String, std::sync::Arc<tokio::sync::Notify>)>>,
 }
 type Shared = Arc<Config>;
 fn tls_config() -> Result<Option<TlsAcceptor>, Error> {
@@ -204,6 +208,7 @@ async fn asset(uri: axum::http::Uri) -> Response {
         | "/workouts"
         | "/workouts/detail"
         | "/assistant"
+        | "/assistant/code"
         | "/assistant/monitors"
         | "/assistant/memory"
         | "/assistant/research"
@@ -235,6 +240,16 @@ async fn asset(uri: axum::http::Uri) -> Response {
         "/Center.js" => (
             [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
             include_str!(concat!(env!("OUT_DIR"), "/Center.js")),
+        )
+            .into_response(),
+        "/Markdown.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_str!(concat!(env!("OUT_DIR"), "/Markdown.js")),
+        )
+            .into_response(),
+        "/CodeBlock.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_str!(concat!(env!("OUT_DIR"), "/CodeBlock.js")),
         )
             .into_response(),
         "/AssistantUI.js" => (
@@ -299,6 +314,7 @@ async fn serve() -> Result<(), Error> {
             .build()?,
         weather: Default::default(),
         busy: tokio::sync::Semaphore::new(1),
+        generation: Default::default(),
     });
     let listener = TcpListener::bind(addr).await?;
     service::init(cfg.clone()).await?;
@@ -325,7 +341,9 @@ async fn serve() -> Result<(), Error> {
             "/api/research",
             get(research::status).post(research::change),
         )
-        .route("/api/weather",post(weather::forecast))
+        .route("/api/weather", post(weather::forecast))
+        .route("/api/assistant/modules", post(conversation::import_module))
+        .route("/api/assistant/stop", post(conversation::stop))
         .route("/api/assistant/coros", post(conversation::coros))
         .route("/api/monitors", get(monitor::status).post(monitor::change))
         .route(
@@ -373,6 +391,7 @@ mod tests {
             "/workouts/",
             "/workouts/detail?workout=2026-01-01T00:00:00Z",
             "/assistant",
+            "/assistant/code",
             "/assistant/monitors",
             "/assistant/memory",
             "/assistant/research",
@@ -386,6 +405,8 @@ mod tests {
             );
         }
         for (path, mime) in [
+            ("/Markdown.js", "text/javascript; charset=utf-8"),
+            ("/CodeBlock.js", "text/javascript; charset=utf-8"),
             ("/favicon.ico?v=1", "image/x-icon"),
             ("/favicon.svg?v=1", "image/svg+xml"),
             ("/apple-touch-icon.png", "image/png"),

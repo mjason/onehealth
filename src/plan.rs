@@ -4,7 +4,7 @@ use chrono::{Datelike, Days, NaiveDate};
 use gateway::Gateway;
 use sha2::{Digest, Sha256};
 
-pub const GUIDE: &str = "高驰仅支持今天。先调用 coros=today，code 写 return {}; 读取最近3次跑步复盘、此前28天的个人基线、近7天健康和已训练记录及今日高驰日历。结合实际感受和数据决定是否休息。休息时不生成草案。已有安排不重复排课。训练时再调用 coros=draft，代码必须 return {date:data.today,sport:1,name:'课程名称',description:'训练说明',reason:'依据记录解释原因和数据缺口，仅本地展示',sections:[[2,2,1800,1,2]]}。sport 1跑步2骑行5越野。每段为[段类型1热身2训练3恢复4冷身,目标1米2秒3爬升米,正整数目标量,强度1心率2配速4功率,区间编号]，指定绝对值改为六项，最后两项为上下界(bpm、秒/公里或瓦)，单值两端相同。用户明确不要强度时只给前三项。间歇组为[重复次数,[[训练段],[恢复段]]]。越野只按距离或爬升，跑步骑行只按距离或时间，骑行不设配速。名称说明用简洁中文，不含私人病史。一次仅生成一份草案。不支持修改已有课程。";
+pub const GUIDE: &str = "高驰仅支持今天。先调用 coros=today，code 写 export default {}; 读取最近3次跑步复盘、此前28天的个人基线、近7天健康和已训练记录及今日高驰日历。结合实际感受和数据决定是否休息。休息时不生成草案。已有安排不重复排课。训练时再调用 coros=draft，代码用 export default {date:data.today,sport:1,name:'课程名称',description:'训练说明',reason:'依据记录解释原因和数据缺口，仅本地展示',sections:[[2,2,1800,1,2]]}。sport 1跑步2骑行5越野。每段为[段类型1热身2训练3恢复4冷身,目标1米2秒3爬升米,正整数目标量,强度1心率2配速4功率,区间编号]，指定绝对值改为六项，最后两项为上下界(bpm、秒/公里或瓦)，单值两端相同。用户明确不要强度时只给前三项。间歇组为[重复次数,[[训练段],[恢复段]]]。越野只按距离或爬升，跑步骑行只按距离或时间，骑行不设配速。名称说明用简洁中文，不含私人病史。一次仅生成一份草案。不支持修改已有课程。";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Course {
@@ -235,7 +235,7 @@ pub fn receipt(raw: &str) -> Value {
         ]
         .iter()
         .any(|k| s.contains(k));
-    json!({"state":if success{"sent"}else{"unknown"},"message":display(raw).chars().take(1800).collect::<String>()})
+    json!({"state":if success{"sent"}else{"unknown"},"message":if success{"已写入高驰日历"}else{"请先在高驰日历核对写入结果"}})
 }
 
 #[cfg(test)]

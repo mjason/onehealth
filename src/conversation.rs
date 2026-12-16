@@ -6,8 +6,9 @@ use std::{collections::HashSet, path::Path};
 #[derive(Deserialize)]
 pub struct Question {
     question: String,
-    selected: chrono::NaiveDate,
     revision: usize,
+    parent: Option<usize>,
+    generation: Option<String>,
     weather: Option<String>,
     #[serde(rename = "utcOffsetMinutes")]
     utc_offset_minutes: Option<i32>,
@@ -19,12 +20,15 @@ struct Exchange {
     #[serde(default)]
     calculations: Vec<Value>,
     answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Value>,
     #[serde(default)]
     local: bool,
 }
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Thread {
+    modules: library::Registry,
     history: Vec<Exchange>,
     memories: Vec<String>,
     digest: String,
@@ -35,7 +39,7 @@ struct Thread {
 impl Thread {
     fn view(&self, pending: bool) -> Json<Value> {
         Json(
-            json!({"today":chrono::Local::now().date_naive(),"history":self.history,"memories":self.memories,"digest":self.digest,"covered":self.covered.saturating_sub(self.since),"pending":pending}),
+            json!({"today":chrono::Local::now().date_naive(),"modules":self.modules,"history":self.history,"memories":self.memories,"digest":self.digest,"covered":self.covered.saturating_sub(self.since),"pending":pending}),
         )
     }
     fn forget(&mut self, needle: &str) -> String {
@@ -112,14 +116,30 @@ impl Thread {
         }
         None
     }
-    async fn compress(&mut self, s: &Config) {
+    // Each turn references the length of its parent prefix. Older files are linear.
+    fn branch(&self, mut end: usize) -> Vec<(usize, &Exchange)> {
+        let mut turns = Vec::new();
+        while end > self.since {
+            let i = end - 1;
+            let h = &self.history[i];
+            if !h.local && !h.context.as_ref().is_some_and(|v| v["stopped"] == true) {
+                turns.push((i, h))
+            }
+            end = h
+                .context
+                .as_ref()
+                .and_then(|v| v["parent"].as_u64())
+                .map_or(i, |n| i.min(n as usize));
+        }
+        turns.reverse();
+        turns
+    }
+    async fn compress(&mut self, s: &Config, end_index: usize) {
         let start = self.covered.max(self.since);
         let normal: Vec<_> = self
-            .history
-            .iter()
-            .enumerate()
-            .skip(start)
-            .filter(|(_, h)| !h.local)
+            .branch(end_index)
+            .into_iter()
+            .filter(|(i, _)| *i >= start)
             .collect();
         if normal.len() <= 8 {
             return;
@@ -152,14 +172,9 @@ impl Thread {
         };
         self.covered = end;
     }
-    fn context(&self, question: &str) -> Chat {
-        let normal: Vec<_> = self
-            .history
-            .iter()
-            .skip(self.since)
-            .filter(|h| !h.local)
-            .collect();
-        let split = normal.len().saturating_sub(5);
+    fn context(&self, question: &str, end_index: usize) -> Chat {
+        let normal: Vec<_> = self.branch(end_index).into_iter().map(|(_, h)| h).collect();
+        let split = normal.len().saturating_sub(5) / 4 * 4;
         let keys = terms(question);
         let mut related: Vec<_> = normal[..split]
             .iter()
@@ -173,15 +188,22 @@ impl Thread {
         related.truncate(3);
         related.sort_unstable_by_key(|x| x.1);
         let mut messages = vec![];
-        for h in related
-            .iter()
-            .map(|&(_, i)| &normal[i])
-            .chain(&normal[split..])
-        {
-            let date = h.at.with_timezone(&chrono::Local).format("%Y-%m-%d");
+        for h in &normal[split..] {
+            let mut meta = h
+                .context
+                .as_ref()
+                .and_then(|v| v.get("request"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let stamp = meta["当地时间"]
+                .as_str()
+                .or_else(|| h.context.as_ref()?.get("clock")?.as_str())
+                .map(clock::minute)
+                .unwrap_or_else(|| clock::stamp(clock::local(h.at, None)));
+            meta["当地时间"] = json!(stamp);
             messages.push(Turn {
                 role: "user".into(),
-                content: format!("[{date}] {}", clip(&h.question, 600)),
+                content: format!("本轮信息 {meta}\n用户问题 {}", h.question),
             });
             messages.push(Turn {
                 role: "assistant".into(),
@@ -206,6 +228,17 @@ impl Thread {
                 question
             )
         };
+        let mut content = content;
+        for (_, i) in related {
+            let h = normal[i];
+            content = format!(
+                "往期参考 {} {} / {}\n{}",
+                h.at.date_naive(),
+                clip(&h.question, 200),
+                clip(&h.answer, 400),
+                content
+            );
+        }
         messages.push(Turn {
             role: "user".into(),
             content,
@@ -265,6 +298,49 @@ pub async fn history(State(s): State<Shared>) -> Result<Json<Value>, Code> {
     let thread = load(&s.svc.root.join("conversation.json")).await?;
     Ok(thread.view(s.busy.available_permits() == 0))
 }
+// Restore a reviewed module without generating a chat message or sending
+// its source to a model. Existing names require the exact current version.
+pub async fn import_module(
+    State(s): State<Shared>,
+    Json(module): Json<Value>,
+) -> Result<Json<Value>, Code> {
+    let _permit = s.busy.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    let path = s.svc.root.join("conversation.json");
+    let mut thread = load(&path).await?;
+    let result = eval::publish(&mut thread.modules, &json!({"module":module}))
+        .await
+        .map_err(|_| Code::UNPROCESSABLE_ENTITY)?;
+    engine::save(&path, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+    let stored = load(&path).await?;
+    if stored
+        .modules
+        .get(module["name"].as_str().ok_or(Code::BAD_REQUEST)?)
+        .is_none()
+    {
+        return Err(Code::INSUFFICIENT_STORAGE);
+    }
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+pub struct Stop {
+    generation: String,
+}
+pub async fn stop(State(s): State<Shared>, Json(req): Json<Stop>) -> Code {
+    if let Some((id, signal)) = &*s.generation.lock().unwrap() {
+        if *id == req.generation {
+            signal.notify_one();
+            return Code::NO_CONTENT;
+        }
+    }
+    Code::NOT_FOUND
+}
+struct Active<'a>(&'a Config);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.generation.lock().unwrap().take();
+    }
+}
 pub async fn send(
     State(s): State<Shared>,
     headers: axum::http::HeaderMap,
@@ -305,26 +381,53 @@ async fn respond(
     }
     tokio::spawn(async move {
         let _permit = s.busy.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
+        let signal=std::sync::Arc::new(tokio::sync::Notify::new());
+        let _active=Active(&s);
+        if let Some(id)=request.generation.as_ref().filter(|id|id.len()<=80 && !id.is_empty()) {
+            *s.generation.lock().unwrap()=Some((id.clone(),signal.clone()));
+        }
         let path = s.svc.root.join("conversation.json");
         let mut thread = load(&path).await?;
         if request.revision != thread.history.len() {
             return Err(Code::CONFLICT);
         }
+        let parent=request.parent.unwrap_or(request.revision);
+        if parent>request.revision {return Err(Code::CONFLICT)}
+        if parent!=request.revision {
+            thread.covered=thread.since;
+            thread.digest.clear();
+        }
+        let sent=clock::local(Utc::now(),request.utc_offset_minutes);
+        let clock=clock::stamp(sent);
+        let mut context=Some(json!({"clock":clock}));
         let (answer, calculations, local) = if let Some(reply) = thread.command(&request.question) {
+            if parent!=request.revision{return Err(Code::BAD_REQUEST)}
             (reply, vec![], true)
         } else {
-            thread.compress(&s).await;
-            let chat = thread.context(&request.question);
-            let (text, calls) = eval::complete(
-                &s,
-                chat,
-                request.selected,
-                feed.as_ref(),
-                request.weather.as_deref(),
-                request.utc_offset_minutes,
-            )
-            .await?;
-            (text, calls, false)
+            let forecast=weather::lookup(&s,request.weather.as_deref()).await;
+            let meta=json!({"当地时间":clock,"训练日":chrono::Local::now().date_naive(),"天气可用":forecast.is_some(),"监控":monitor::names(&s.svc.root)});
+            let mut modules=thread.modules.clone();
+            let mut usage=eval::Usage::default();
+            let generate=async {
+                thread.compress(&s,parent).await;
+                let mut chat=thread.context(&request.question,parent);
+                let last=chat.messages.last_mut().unwrap();
+                last.content=format!("本轮信息 {meta}\n用户问题 {}",last.content);
+                eval::complete(&s,chat,sent,feed.as_ref(),forecast.as_ref(),&request.question,&mut usage,&mut modules).await
+            };
+            let (text,calls,stopped)=if let Some(tx)=&feed{
+                tokio::select! {
+                    biased;
+                    _=signal.notified()=>(tx.partial(),vec![],true),
+                    _=tx.closed()=>(tx.partial(),vec![],true),
+                    result=generate=>{let (text,calls)=result?;(text,calls,false)}
+                }
+            }else{let (text,calls)=generate.await?;(text,calls,false)};
+            if !stopped {thread.modules=modules;}
+            let used=calls.iter().find(|c|c["tool"]=="weather" && c["result"]["current"].is_object()).map(|c|&c["result"]);
+            context=Some(json!({"clock":clock,"parent":parent,"stopped":stopped,"request":meta,"usage":usage,
+                "temperature":used.map(|f|&f["current"]["temperature_2m"]),"place":used.map(|f|&f["place"])}));
+            (text,calls,false)
         };
         if calculations.iter().any(|c| c["draft"].is_object()) {
             for prior in thread.history.iter_mut().flat_map(|h| &mut h.calculations) {
@@ -339,6 +442,7 @@ async fn respond(
             question: request.question,
             calculations,
             answer,
+            context,
             local,
         });
         tokio::task::spawn_blocking(move || {
@@ -370,20 +474,30 @@ mod tests {
                     format!("体重 {i}")
                 },
                 answer: i.to_string(),
+                context: None,
                 calculations: vec![],
                 local: false,
             })
             .collect();
         engine::save(&file, &t).unwrap();
         let mut h = load(&file).await.unwrap();
-        let chat = h.context("马拉松目标是什么");
-        assert_eq!(chat.messages.len(), 13);
-        assert_eq!(chat.messages[1].content, "0");
+        let chat = h.context("马拉松目标是什么", 12);
+        assert_eq!(chat.messages.len(), 17);
+        assert_eq!(chat.messages[1].content, "4");
         assert!(chat.messages.last().unwrap().content.contains("每周跑三次"));
+        assert!(chat.messages[0].content.contains("当地时间"));
         assert!(payload(chat).is_some());
+        h.history[11].context = Some(json!({"parent":2}));
+        assert_eq!(
+            h.branch(12).iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [0, 1, 11]
+        );
+        h.history[11].context = Some(json!({"parent":2,"stopped":true}));
+        assert_eq!(h.branch(12).len(), 2);
+        assert_eq!(h.branch(11).len(), 11);
         assert!(h.command("忘记每周跑三次").is_some());
         assert!(h.memories.is_empty());
-        assert_eq!(h.context("马拉松目标是什么").messages.len(), 1);
+        assert_eq!(h.context("马拉松目标是什么", 12).messages.len(), 1);
         assert_eq!(h.history.len(), 12);
         std::fs::write(&file, b"invalid").unwrap();
         assert!(load(&file).await.is_err());
@@ -408,6 +522,7 @@ pub async fn notify(s: &Shared, note: &str) -> Result<(), Code> {
         at: Utc::now(),
         question: String::new(),
         answer: note.into(),
+        context: None,
         calculations: vec![],
         local: true,
     });
@@ -545,6 +660,7 @@ mod daily_tests {
             question: String::new(),
             calculations: vec![c],
             answer: String::new(),
+            context: None,
             local: false,
         });
         assert!(thread.draft_mut("a").is_err());
