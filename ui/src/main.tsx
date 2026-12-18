@@ -803,7 +803,7 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
         {memory.memories.map(m=><div key={m} className="memo"><span>{m}</span><button disabled={busy||pending||!!draft.trim()} onClick={()=>suggest("忘记："+m)}>填写移除指令</button></div>)}
         {memory.memories.length>0&&<p className="shelf-note">发送移除指令后，助理会重置摘要并停止引用此前对话，原文仍保留。</p>}
         <h3>对话摘要{memory.covered>0?" · 已压缩 "+memory.covered+" 轮":""}</h3>
-        <p className="shelf-note">助理自动整理的历史上下文，可能有遗漏。</p>
+        <p className="shelf-note">下次提问时，跨天或检测到城市变化会提前整理。当天累计 8 轮后保留最近 4 轮，其余归入摘要。原文仍可回看。</p>
         {memory.digest?<div className="memory-digest"><Markdown text={memory.digest}/></div>:<p className="shelf-empty">尚未生成摘要</p>}
       </div>}
       {panel==="tools"&&<div className="agent-info">
