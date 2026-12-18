@@ -22,7 +22,7 @@ docker compose pull
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.3.0`。
+打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.3.1`。
 
 从旧版离线部署切换时，保留原 .env 和 health 卷，在原目录将旧 compose.yaml 备份后换成仓库版本。自定义过端口或挂载时先合并更改。
 
@@ -37,7 +37,7 @@ docker load -i onehealth-linux-amd64.tar.gz
 docker compose up -d
 ```
 
-3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.3.0 .` 代替下载和载入镜像。
+3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.3.1 .` 代替下载和载入镜像。
 
 ### 可选配置
 

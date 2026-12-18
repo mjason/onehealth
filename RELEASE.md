@@ -1,22 +1,19 @@
-## v0.3.0
+## v0.3.1
 
-### 助理与代码库
+### iPhone 智能同步
 
-- 新增「代码与记忆」页面。可以查看长期记忆、监控、研究和可复用的 JavaScript 模块，包括源码、测试、版本和引用次数。
-- 助理可以创建和更新模块，经过离线测试后保存。自动生成的 `index.js` 汇集 JSDoc 和导出信息，支持正则检索和按需加载。
-- 交互式 `code_eval` 支持 ES 模块、静态 `import`、顶层 `await` 和 `export default`，兼容旧脚本的 `return`。只读 `node:fs` 和 `node:fs/promises` 仅能访问代码库快照。
+- 指令在连接、读取和提交前检查锁屏状态。检测到锁屏就停止本次运行，保留上次成功保存的进度。
+- 日常检查成功后，服务器在两小时内跳过重复读取。如果只剩历史批次未完成，下次触发会单独重试该批次。
+- 上传前先核对 SHA-256。日常批次与上次完全相同时，跳过正文上传。网络中断或上传失败后，等待下一次触发重试。
+- 数据中心显示下次可检查的时间和历史补传状态。如需提前更新，点「跳过本次等待」，再在解锁的 iPhone 上运行指令。
 
-### 对话体验
+### 从 v0.3.0 更新
 
-- 支持停止生成、编辑提问、重新回答、切换回答版本和复制回答。停止后保留已收到的文字。
-- 每轮提问自动带上当地时间。支持按城市或地址查天气，定位失败时可沿用上次的粗略位置，也可手动更换城市。
-- 改进流式 Markdown、中文标点、加粗内的行内代码、嵌套列表和表格。代码块支持语法高亮、复制和自动换行。
-- 修复指标页和对话滚动问题，优化移动端布局与高驰训练卡片的中文提示。
+1. 备份资料库，保留现有 Compose 配置和数据卷。使用固定标签时将镜像改为 `ghcr.io/mjason/onehealth:v0.3.1`，执行 `docker compose pull` 和 `docker compose up -d`。
+2. 已安装智能同步版的用户可继续使用。旧指令仍可上传，但要使用智能同步，需在数据中心重新扫码、替换指令并粘贴新配置，保持解锁完成首次运行。
+3. 在 iPhone「快捷指令 → 自动化 → ＋ → App」选择常用 App，选「打开时 → 立即运行 → OneHealth Web」。已有定时自动化可以保留。
 
-### 升级提示
-
-- 请先备份资料库并保留原有数据卷。使用固定镜像标签时，把 `ONEHEALTH_IMAGE` 更新为 `ghcr.io/mjason/onehealth:v0.3.0` 再拉取镜像。旧版 Compose 请确认仍传入 `OH_WEB_TOKEN`。
-- **启用助理前请了解联网能力。** 交互式脚本可同时使用健康数据和 `fetch`，有将记录发送给外部站点的能力。可在工具调用详情检查访问站点和代码。停止或编辑对话无法撤销已经发出的请求和已完成的高驰写入。留空 `DEEPSEEK_API_KEY` 可关闭助理。
+解锁本身不会触发同步，服务器也不能远程唤醒 iPhone。若在健康查询期间锁屏或网络不可用，iOS 仍可能提示失败。
 
 ### 安装
 
@@ -25,7 +22,7 @@ OneHealth Web 自托管个人健康资料库，支持 Apple 健康导入、快�
 在线部署可使用 [GitHub Packages](https://github.com/mjason/onehealth/pkgs/container/onehealth) 的多架构镜像和仓库的 [compose.yaml](https://raw.githubusercontent.com/mjason/onehealth/main/compose.yaml)。
 
 ```sh
-docker pull ghcr.io/mjason/onehealth:v0.3.0
+docker pull ghcr.io/mjason/onehealth:v0.3.1
 ```
 
 离线部署请下载对应平台的 Docker 镜像和 compose.yaml。Intel / AMD 选 amd64，Apple Silicon 和 ARM 服务器选 arm64。可使用 SHA256SUMS 校验。
