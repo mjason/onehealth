@@ -21,6 +21,8 @@ type Status = {
   paired: boolean;
   applePhase?: "scan" | "claimed" | "expired";
   appleEvent?: string;
+  appleNext?: { at:number; historyPending:boolean };
+  appleForce?: boolean;
   local: boolean;
   address: string;
   daily: string;
@@ -55,6 +57,7 @@ const reason: Record<string, string> = {
 const empty: Scope = { days: 30, metrics: [], workouts: false };
 type Feedback = { text:string; error:boolean };
 const completed:Record<string,string>={
+  "apple-now":"已解除间隔限制，请在解锁的 iPhone 上运行 OneHealth Web",
   rebuild:"健康指标已重新计算",pair:"上传令牌已生成",revoke:"已撤销 iPhone 配对",
   "login-finish":"已连接高驰",pause:"已归档该记录",restore:"已恢复重试",
   scope:"已保存共享范围",auto:"已开启高驰自动同步"
@@ -273,14 +276,25 @@ export function Center({
             <small>{s.address}</small>
           </>}
           <div className="sync-guide">
-            <strong>每日自动同步 · 在 iPhone 设置</strong>
-            <div className="sync-times">{["08:00","12:00","18:00","23:00"].map(t=><b key={t}>{t}</b>)}</div>
-            <span>首次上传成功后，在「快捷指令 → 自动化 → ＋ → 特定时间」选择每天、立即运行，选取 OneHealth Web。建议按上面四个时间分别创建。</span>
-            <span>服务器无法替你创建或查看个人自动化。若漏传，请解锁后运行一次，并确认手机能访问此服务器。</span>
+            <strong>智能同步 · 锁屏时跳过</strong>
+            {s.paired&&<div className="apple-window">
+              <span>{s.appleForce?"请在解锁的 iPhone 上运行指令，本次不受间隔限制。":
+                s.appleNext?"下次日常检查最早于 "+new Date(s.appleNext.at*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false})+"，需由 iPhone 触发。":"等待 iPhone 触发下一次同步。"}</span>
+              {s.appleNext&&!s.appleForce&&<button disabled={locked} onClick={()=>act("apple-now")}>跳过本次等待</button>}
+              {s.appleForce&&/iPhone|iPad/i.test(navigator.userAgent)&&<a href="shortcuts://run-shortcut?name=OneHealth%20Web">运行快捷指令</a>}
+            </div>}
+            {s.paired&&s.appleNext?.historyPending&&<span>还有一批历史记录待补传，等待期间可单独重试。</span>}
+            <span>请安装智能同步版。日常检查成功后，2 小时内跳过重复读取。解锁本身不会触发补传。</span>
+            <span>在「快捷指令 → 自动化 → ＋ → App」选择常用 App，勾选「打开时」，选择「立即运行」和 OneHealth Web。</span>
+            <details><summary>更新旧指令与保留定时同步</summary>
+              <p>已有旧版请重新扫码，下载后选「替换」，粘贴新配置。解锁并保持亮屏运行一次，确认上方接收状态。数据相同时不会重复上传，日常同步时间保持不变。</p>
+              <p>可保留「特定时间」自动化，确认选中新版指令。手机需能访问服务器。</p>
+              <div className="sync-times">{["08:00","12:00","18:00","23:00"].map(t=><b key={t}>{t}</b>)}</div>
+            </details>
           </div>
           <details><summary>手动安装与令牌管理</summary>
             <div className="extras">
-            <a className="pick" href="/OneHealth.shortcut" download><Download/>下载指令</a>
+            <a className="pick" href="/OneHealth.shortcut" download><Download/>下载智能同步版</a>
             <button disabled={locked} onClick={()=>act("pair")}>{s.paired?"重置令牌":"生成上传令牌"}</button>
             <button disabled={locked} onClick={()=>act("revoke")}>撤销配对</button>
             </div>
@@ -298,7 +312,7 @@ export function Center({
               → 高级中允许共享大量数据。已有自动化请确认运行的是新版 OneHealth Web。
             </p>
             <p>
-              每天首次回看 48 小时，当天再次运行重叠 30 分钟。每次另回填 15
+              每天首次回看 48 小时，当天再次运行重叠 30 分钟。每轮另回填 15
               天的睡眠、静息心率、HRV、最大摄氧量、体重和体脂率。长时间中断请补导完整
               ZIP。
             </p>

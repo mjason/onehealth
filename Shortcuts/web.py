@@ -13,6 +13,20 @@ def prompt(label):
     questions.append(dict(ActionIndex=len(actions),Category='Parameter',ParameterKey='WFTextActionText',Text=label,DefaultValue=''))
     return action('gettext','Text',WFTextActionText='请粘贴 OneHealth 配对配置')
 config=prompt('粘贴 OneHealth 数据中心提供的整段配对配置（地址和令牌）')
+def skip_if_locked():
+    # Device Is Locked is numeric (0/1). Do not test for "has a value":
+    # the unlocked state is a value too. Exit without showing a dialog.
+    locked=action('getdevicedetails','Device Is Locked',WFDeviceDetail='Device Is Locked')
+    number=dict(locked,Aggrandizements=[dict(Type='WFCoercionVariableAggrandizement',
+                                             CoercionItemClass='WFNumberContentItem')])
+    group=begin_if(number,2,WFNumberValue='0')
+    action('nothing')
+    action('exit')
+    end_if(group)
+
+# The first Text action must remain the import question. Check before
+# contacting the server, so a locked run does not activate a pending token.
+skip_if_locked()
 def stop(message):
     action('showresult',Text=text(message))
     action('exit')
@@ -47,9 +61,11 @@ otherwise(private)
 stop(missing)
 end_if(private)
 end_if(secure)
-action('comment',WFCommentActionText='OneHealth Web · JSON 上传版 · 首个文本为配对配置，请勿分享。每日首次回看 48 小时，之后重叠 30 分钟。另回填 15 天历史。')
-def request(path,doc=None,stamp=None):
+action('comment',WFCommentActionText='OneHealth Web · 智能同步版 · 自动化可选择打开 App 时运行。锁屏跳过，服务器决定是否采集。首个文本为配对配置，请勿分享。每日首次回看 48 小时，之后重叠 30 分钟。另回填 15 天历史。')
+def request(path,doc=None,stamp=None,digest=None):
     headers={'Authorization':text('Bearer ',key)}
+    if path=='daily':headers['X-OH-Sync']=text('smart-v1')
+    if digest:headers['X-OH-Digest']=text(digest)
     fields={}
     if doc:
         headers.update({'Content-Type':text('application/json'),'X-OH-Time':text(stamp)})
@@ -61,17 +77,24 @@ def request(path,doc=None,stamp=None):
     response=action('downloadurl','Contents of URL',WFURL=text(url,'/',path),WFHTTPMethod='POST' if doc else 'GET',
         WFHTTPHeaders=state('WFDictionaryFieldValue',dict(WFDictionaryFieldValueItems=items)),**fields)
     return action('gettext','Text',WFTextActionText=text(response))
-def check(reply,message):
-    failed=begin_if(reply,5,WFConditionalActionString=text('OH_OK'))
-    action('showresult',Text=text(message))
+def silent_stop():
+    action('nothing')
     action('exit')
+def check(reply):
+    failed=begin_if(reply,5,WFConditionalActionString=text('OH_OK'))
+    silent_stop()
     end_if(failed)
 now=action('date','Date',WFDateActionMode='Current Date')
 today=date(now,'yyyy-MM-dd')
 previous=request('daily')
 offline=begin_if(previous,101)
-stop('未连接到 OneHealth。请检查手机能否打开服务器，确认配对配置未过期，并在数据中心查看连接状态。')
+silent_stop()
 end_if(offline)
+skip=begin_if(previous,4,WFConditionalActionString=text('OH_SKIP'))
+silent_stop()
+end_if(skip)
+# A failed historical batch can be retried without re-reading today's data.
+collect=begin_if(previous,5,WFConditionalActionString=text('OH_HISTORY'))
 def daily_match():
     return begin_if(previous,8,WFConditionalActionString=text(today))
 same=daily_match()
@@ -90,10 +113,29 @@ def daily(label):
     otherwise(window)
     find_samples(label,1001,dict(Number='2',Unit=16))
     return end_if(window)
+skip_if_locked()
 doc=build(types,daily)
+# Ignore a batch if the phone locked while samples were being collected.
+skip_if_locked()
 populated=begin_if(doc,99,WFConditionalActionString=text('"start"'))
-check(request('daily',doc,date(now,'yyyy-MM-dd HH:mm:ss')), '日常数据未确认保存。请在 OneHealth 数据中心查看接收状态。')
+digest=action('hash','Hash',WFHashType='SHA256',WFInput=token(doc))
+decision=request('daily',digest=digest)
+changed=begin_if(decision,5,WFConditionalActionString=text('OH_SAME'))
+send=begin_if(decision,4,WFConditionalActionString=text('OH_SEND'))
+check(request('daily',doc,date(now,'yyyy-MM-dd HH:mm:ss')))
+otherwise(send)
+silent_stop()
+end_if(send)
+end_if(changed)
+otherwise(populated)
+silent_stop()
+end_if(populated)
+end_if(collect)
+
 checkpoint=request('history')
+missing_history=begin_if(checkpoint,101)
+silent_stop()
+end_if(missing_history)
 active=begin_if(checkpoint,5,WFConditionalActionString=text('done'))
 first=begin_if(checkpoint,4,WFConditionalActionString=text('new'))
 action('date','Date',WFDateActionMode='Specified Date',WFDateActionDate=text(now))
@@ -102,12 +144,13 @@ action('date','Date',WFDateActionMode='Specified Date',WFDateActionDate=text(che
 upper=end_if(first)
 lower=subtract(upper,15*1440)
 start=subtract(lower,1)
+skip_if_locked()
 hist=build(['SleepAnalysis','RestingHeartRate','HeartRateVariabilitySDNN','VO2Max','BodyMass','BodyFatPercentage'],
     lambda label:find_samples(label,1003,dict(Date=token(start),AnotherDate=token(upper))))
-check(request('history',hist,date(lower,'yyyy-MM-dd HH:mm:ss')), '日常数据已保存，本次历史回填未确认。请在数据中心查看接收状态。')
+skip_if_locked()
+check(request('history',hist,date(lower,'yyyy-MM-dd HH:mm:ss')))
 end_if(active)
-otherwise(populated)
-action('showresult',Text=text('没有可读取的健康记录，请检查权限。'))
-end_if(populated)
+# Avoid returning server text or health samples to the calling automation.
+action('nothing')
 result=dict(g['workflow'],WFWorkflowName='OneHealth Web',WFWorkflowImportQuestions=questions,WFWorkflowActions=actions)
 Path(sys.argv[1]).write_bytes(plistlib.dumps(result,fmt=plistlib.FMT_BINARY))

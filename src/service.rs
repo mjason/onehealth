@@ -6,7 +6,10 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use subtle::ConstantTimeEq;
 use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 type Api<T> = Result<T, Code>;
@@ -26,12 +29,40 @@ async fn put(file: PathBuf, bytes: &[u8]) -> Api<()> {
 async fn read(path: PathBuf) -> Value {
     serde_json::from_slice(&fs::read(path).await.unwrap_or_default()).unwrap_or_default()
 }
+const APPLE_INTERVAL: i64 = 2 * 60 * 60;
+
+// The receipt records a successful check, not just a connection attempt.
+// Comparing the two independent cursors also works after a restart.
+#[derive(serde::Serialize, Deserialize)]
+struct AppleReceipt {
+    checked: i64,
+    daily: String,
+    history: String,
+    digest: String,
+}
+impl AppleReceipt {
+    fn decision(&self, now: i64, daily: &str, history: &str) -> Option<&'static str> {
+        if self.daily != daily
+            || daily == "new"
+            || !(0..APPLE_INTERVAL).contains(&now.saturating_sub(self.checked))
+        {
+            return None;
+        }
+        Some(if history != "done" && self.history == history {
+            "OH_HISTORY"
+        } else {
+            "OH_SKIP"
+        })
+    }
+}
+
 pub struct Service {
     pub(crate) root: PathBuf,
 
     pub(crate) ingest: SocketAddr,
     pub(crate) ticket: Mutex<Option<pairing::Ticket>>,
     pub(crate) apple_event: Mutex<Option<String>>,
+    apple_force: AtomicBool,
     pub(crate) writer: Mutex<()>,
     pub(crate) coros_lock: Mutex<()>,
     last: Mutex<String>,
@@ -78,6 +109,7 @@ impl Service {
             ingest,
             ticket: Mutex::new(None),
             apple_event: Mutex::new(None),
+            apple_force: AtomicBool::new(false),
             writer: Mutex::new(()),
             coros_lock: Mutex::new(()),
             last: Mutex::new(String::new()),
@@ -108,6 +140,74 @@ impl Service {
             .await
             .unwrap_or_else(|_| "new".into())
     }
+    async fn receipt(&self) -> Option<AppleReceipt> {
+        let bytes = fs::read(self.root.join("apple.sync.json")).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    // Called under the same writer lock as the upload. A duplicate is a
+    // completed check but must never move the lower bound of the next query.
+    async fn checked(&self, daily: String, digest: String) -> Api<()> {
+        let receipt = AppleReceipt {
+            checked: chrono::Utc::now().timestamp(),
+            daily,
+            history: self.cursor("history").await,
+            digest,
+        };
+        put(
+            self.root.join("apple.sync.json"),
+            &serde_json::to_vec(&receipt).map_err(|_| Code::INTERNAL_SERVER_ERROR)?,
+        )
+        .await?;
+        self.apple_force.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn smart_check(&self, headers: &HeaderMap) -> Api<String> {
+        let Ok(_guard) = self.writer.try_lock() else {
+            return Ok("OH_SKIP".into());
+        };
+        let daily = self.cursor("daily").await;
+        let last = self.receipt().await;
+        let now = chrono::Utc::now().timestamp();
+        let record = |message: &str| {
+            Some(format!(
+                "{} · {}",
+                chrono::Local::now().format("%m-%d %H:%M"),
+                message
+            ))
+        };
+        if let Some(header) = headers.get("x-oh-digest") {
+            let hash = header.to_str().map_err(|_| Code::BAD_REQUEST)?;
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Code::BAD_REQUEST);
+            }
+            if let Some(receipt) = last
+                && receipt.daily == daily
+                && daily != "new"
+                && hash.eq_ignore_ascii_case(&receipt.digest)
+                && self
+                    .root
+                    .join("originals")
+                    .join(format!("{}.json.ok", hash.to_ascii_lowercase()))
+                    .is_file()
+            {
+                self.checked(daily, receipt.digest).await?;
+                *self.apple_event.lock().await = record("日常记录没有变化，已跳过重复上传");
+                return Ok("OH_SAME".into());
+            }
+            return Ok("OH_SEND".into());
+        }
+        if !self.apple_force.load(Ordering::Relaxed)
+            && let Some(receipt) = last
+            && let Some(decision) = receipt.decision(now, &daily, &self.cursor("history").await)
+        {
+            return Ok(decision.into());
+        }
+        *self.apple_event.lock().await = record("已连接，等待健康数据。若未完成，下次触发将重试");
+        Ok(daily)
+    }
+
     async fn import(
         &self,
         ext: &str,
@@ -186,7 +286,8 @@ impl Service {
                 empty = true
             }
         }
-        let name = format!("{:x}.{ext}", hash.finalize());
+        let digest = format!("{:x}", hash.finalize());
+        let name = format!("{digest}.{ext}");
         let dir = self.root.join("originals");
         fs::create_dir_all(&dir).await.map_err(io)?;
         let path = dir.join(&name);
@@ -211,6 +312,9 @@ impl Service {
                     stamp = "done".into()
                 }
                 put(self.root.join(format!("{kind}.cursor")), stamp.as_bytes()).await?;
+            }
+            if !history && (old == "new" || stamp >= old) {
+                self.checked(stamp, digest).await?;
             }
         }
         Ok("OH_OK")
@@ -334,6 +438,7 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
     };
     let daily = req.uri().path() == "/apple/daily";
     let posting = req.method() == "POST";
+    let smart = daily && !posting && smart_client(req.headers());
     let empty_body = posting && req.body().size_hint().exact() == Some(0);
     let key = req
         .headers()
@@ -359,6 +464,7 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
                 return code.into_response();
             }
             *lock = None;
+            s.svc.apple_force.store(true, Ordering::Relaxed);
         } else {
             let expected = fs::read(s.svc.root.join("upload.sha256"))
                 .await
@@ -372,7 +478,7 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
     }
     let mut response = next.run(req).await;
     let status = response.status();
-    if daily || posting || !status.is_success() {
+    if (daily && !smart) || posting || !status.is_success() {
         let message = match (status.as_u16(), daily, posting) {
             (200, true, false) => {
                 "已连接，等待健康数据。若一直停留在这里，请解锁 iPhone 并检查健康权限"
@@ -394,7 +500,18 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
 }
-async fn checkpoint(State(s): State<Shared>, Path(kind): Path<String>) -> Api<String> {
+fn smart_client(headers: &HeaderMap) -> bool {
+    headers.get("x-oh-sync").is_some_and(|v| v == "smart-v1")
+}
+async fn checkpoint(
+    State(s): State<Shared>,
+    Path(kind): Path<String>,
+    headers: HeaderMap,
+) -> Api<String> {
+    // Legacy shortcuts expect a date or "new" and cannot interpret skip codes.
+    if kind == "daily" && smart_client(&headers) {
+        return s.svc.smart_check(&headers).await;
+    }
     if !matches!(kind.as_str(), "daily" | "history") {
         return Err(Code::BAD_REQUEST);
     }
@@ -431,8 +548,15 @@ async fn status(State(s): State<Shared>) -> Json<Value> {
     let scope = read(svc.root.join("scope.json")).await;
     let phase = svc.ticket.lock().await.as_ref().map(pairing::Ticket::phase);
     let event = svc.apple_event.lock().await.clone();
+    let daily = svc.cursor("daily").await;
+    let history = svc.cursor("history").await;
+    let force = svc.apple_force.load(Ordering::Relaxed);
+    let next = svc.receipt().await.and_then(|r| {
+        let decision = r.decision(chrono::Utc::now().timestamp(), &daily, &history)?;
+        Some(json!({"at":r.checked+APPLE_INTERVAL,"historyPending":decision=="OH_HISTORY"}))
+    });
     Json(
-        json!({"applePhase":phase,"appleEvent":event,"mcpIp":env::var("OH_MCP_IP").ok(),"daily":svc.cursor("daily").await,"history":svc.cursor("history").await,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
+        json!({"applePhase":phase,"appleEvent":event,"mcpIp":env::var("OH_MCP_IP").ok(),"daily":daily,"history":history,"appleNext":next,"appleForce":force,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
     )
 }
 async fn control(
@@ -453,12 +577,19 @@ async fn control(
                 .map(Json)
                 .map_err(|_| Code::BAD_GATEWAY);
         }
+        "apple-now" => {
+            if !svc.root.join("upload.sha256").is_file() {
+                return Err(Code::CONFLICT);
+            }
+            svc.apple_force.store(true, Ordering::Relaxed);
+        }
         "qr" => return pairing::start(svc).await,
         "pair" => {
             let mut lock = svc.ticket.lock().await;
             *lock = None;
             *svc.apple_event.lock().await = None;
             let key = random();
+            svc.apple_force.store(true, Ordering::Relaxed);
             put(
                 svc.root.join("upload.sha256"),
                 &Sha256::digest(key.as_bytes()),
@@ -470,6 +601,7 @@ async fn control(
             let mut lock = svc.ticket.lock().await;
             *lock = None;
             *svc.apple_event.lock().await = None;
+            svc.apple_force.store(false, Ordering::Relaxed);
             let path = svc.root.join("upload.sha256");
             if path.exists() {
                 fs::remove_file(path).await.map_err(io)?;

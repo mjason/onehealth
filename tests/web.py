@@ -1,10 +1,11 @@
-import json,urllib.request as u, tempfile, subprocess,os,time,pathlib,sys,plistlib
+import hashlib,json,urllib.request as u, tempfile, subprocess,os,time,pathlib,sys,plistlib
 from pathlib import Path
 os.chdir(Path(__file__).resolve().parents[1])
 def test():
-    def request(path,data=None,status=200,key=None):
+    def request(path,data=None,status=200,key=None,extra=None):
         api=path.startswith('/api')
         headers={'X-OneHealth':'1','Content-Type':'application/json'} if api or data is not None else {}
+        if extra:headers.update(extra)
         if key:headers['Authorization']='Bearer '+key
         try:
             res=u.urlopen(u.Request('http://127.0.0.1:'+('18741' if api else '18742')+path,headers=headers,data=data if isinstance(data,bytes) or data is None else json.dumps(data).encode()),timeout=180)
@@ -68,6 +69,48 @@ def test():
     assert len(originals)==1 and json.loads(originals[0].read_bytes())==batch
     assert request('/apple/history',key=key)==b'2026-11-30 09:30:00'
     assert json.loads(request('/api/overview'))['daily']['2026-12-15']['步数']==555
+    def smart(digest=None,status=200):
+        headers={'X-OH-Sync':'smart-v1'}
+        if digest:headers['X-OH-Digest']=digest
+        return request('/apple/daily',key=key,status=status,extra=headers)
+    cursor=b'2026-12-15 09:30:00'
+    receipt=Path(tmp,'apple.sync.json')
+    saved=receipt.read_bytes()
+    assert smart()==b'OH_SKIP' and request('/apple/daily',key=key)==cursor
+    assert not status()['appleNext']['historyPending']
+    smart('invalid',400)
+    assert receipt.read_bytes()==saved
+    request('/api/control/apple-now',{})
+    assert status()['appleForce'] and smart()==cursor
+    assert smart('0'*64)==b'OH_SEND'
+    upload(b'',key,expected=400)
+    assert smart()==cursor and receipt.read_bytes()==saved
+    digest=hashlib.sha256(wrapped['onehealthPayload'].encode()).hexdigest()
+    assert smart(digest.upper())==b'OH_SAME'
+    assert not status()['appleForce'] and status()['appleNext']['historyPending']
+    assert smart()==b'OH_HISTORY'
+    assert request('/apple/daily',key=key)==cursor
+    upload(b'',key,'history','2026-11-15 09:30:00',expected=400)
+    assert smart()==b'OH_HISTORY' and request('/apple/history',key=key)==b'2026-11-30 09:30:00'
+    upload(wrapped,key,'history','2026-11-15 09:30:00')
+    assert smart()==b'OH_SKIP'
+    assert len(list(Path(tmp,'originals').glob('*.json')))==1
+    # The phone's local sample cursor is deliberately unrelated to server time.
+    expired=json.loads(receipt.read_bytes())
+    expired['checked']-=7200
+    receipt.write_text(json.dumps(expired))
+    assert smart()==cursor and status()['appleNext'] is None
+    changed=json.loads(json.dumps(batch))
+    changed['batches']['StepCount']['value']='600'
+    raw=json.dumps(changed)
+    assert smart(hashlib.sha256(raw.encode()).hexdigest())==b'OH_SEND'
+    upload({'onehealthPayload':raw},key,stamp='2026-12-15 12:00:00')
+    assert smart()==b'OH_HISTORY'
+    assert request('/apple/daily',key=key)==b'2026-12-15 12:00:00'
+    upload(wrapped,key,'history','2013-12-31 09:30:00')
+    assert smart()==b'OH_SKIP' and request('/apple/history',key=key)==b'done'
+    assert not status()['appleNext']['historyPending']
+    print('Smart sync cooldown, force, digest, failure and history-only retry passed')
     request('/api/control/revoke',{})
     request('/apple/daily',status=401,key=key)
     request('/api/control/scope',{'metrics':['步数'],'days':30,'workouts':False})

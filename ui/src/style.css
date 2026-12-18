@@ -1253,6 +1253,9 @@ input {accent-color:var(--green)}
 
 .hub section>.sync-guide{display:grid;gap:7px;background:#f3f8f7;padding:14px 16px;border-radius:14px;font-size:14px;line-height:1.6}
 .sync-guide span{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.apple-window{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px}
+.sync-guide .apple-window span{color:#145b50;font-variant-numeric:tabular-nums}
+.apple-window :is(button,a){background:white;color:var(--green);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;text-decoration:none}
 .sync-times{display:flex;flex-wrap:wrap;gap:6px}
 .sync-times b{font-variant-numeric:tabular-nums;color:var(--green);background:#dff2ea;border-radius:8px;padding:3px 9px}
 
