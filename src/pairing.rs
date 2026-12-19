@@ -59,13 +59,14 @@ pub fn reachable(addr: &str) -> bool {
                     .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || ip.is_multicast())
         })
 }
-pub async fn start(svc: &service::Service) -> Result<Json<Value>, Code> {
+pub async fn start(svc: &service::Service, bridge: bool) -> Result<Json<Value>, Code> {
     let addr = address(svc.ingest);
     if !reachable(&addr) {
         return Err(Code::BAD_REQUEST);
     }
     let nonce = service::random();
-    let url = format!("{addr}/install#{nonce}");
+    let route = if bridge { "bridge" } else { "install" };
+    let url = format!("{addr}/{route}#{nonce}");
     let qr = QrCode::encode_text(&url, QrCodeEcc::Medium).map_err(|_| Code::BAD_REQUEST)?;
     let mut path = String::new();
     for y in 0..qr.size() {
@@ -75,8 +76,12 @@ pub async fn start(svc: &service::Service) -> Result<Json<Value>, Code> {
             }
         }
     }
-    *svc.ticket.lock().await = Some(Ticket::new(&nonce, false));
-    *svc.apple_event.lock().await = None;
+    if bridge {
+        *svc.bridge_ticket.lock().await = Some(Ticket::new(&nonce, false));
+    } else {
+        *svc.ticket.lock().await = Some(Ticket::new(&nonce, false));
+        *svc.apple_event.lock().await = None;
+    }
     Ok(Json(json!({"qr":path,"size":qr.size()+8,"url":url})))
 }
 async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>, Code> {
@@ -94,8 +99,23 @@ async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Result<Json<
         json!({"config":format!("{}|{token}",address(s.svc.ingest))}),
     ))
 }
+async fn bridge_claim(
+    State(s): State<Shared>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Code> {
+    let mut lock = s.svc.bridge_ticket.lock().await;
+    if !lock
+        .as_ref()
+        .is_some_and(|t| t.valid(body["nonce"].as_str().unwrap_or(""), false))
+    {
+        return Err(Code::GONE);
+    }
+    let token = service::random();
+    *lock = Some(Ticket::new(&token, true));
+    Ok(Json(json!({"token":token})))
+}
 pub fn routes() -> Router<Shared> {
-    Router::new().route("/apple/install",get(async||Html(include_str!("../ui/install.html"))).post(claim))
+    Router::new().route("/apple/bridge-pair",post(bridge_claim)).route("/apple/install",get(async||Html(include_str!("../ui/install.html"))).post(claim))
  .route("/apple/OneHealth.shortcut",get(service::shortcut))
  .layer(DefaultBodyLimit::max(1024))
  .layer(middleware::map_response(|mut res:Response| async move{

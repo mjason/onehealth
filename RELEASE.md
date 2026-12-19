@@ -1,15 +1,16 @@
-## v0.3.2
+## v0.4.0
 
-### 个人助理的上下文与天气
+### OneHealth Bridge
 
-- 下次提问时自动整理上下文。未压缩的普通问答累计 8 轮后保留最近 4 轮，跨当地日期或检测到天气城市变化时提前整理。
-- 删除按关键词把已压缩的旧问答重新插入当前提问的逻辑。长期摘要以用户原话为依据，过滤临时天气和位置。原始聊天记录与手动保存的记忆保留。
-- 询问当天跑步条件时优先采用本轮指定地点和最新天气，区分实时定位、手动城市与上次定位。
-- 记忆页显示当前对话分支实际已整理的轮数。
+- 数据中心新增独立的 iPhone 配对入口，支持扫码、粘贴配对链接、查看同步状态和撤销设备。
+- 新增 [iOS 17+ 原生客户端源码](https://github.com/mjason/onehealth/tree/v0.4.0/Bridge)。可选择 37 种数值指标、睡眠分期和手表训练摘要。首次同步最近 7 天，可按需补齐更早的历史。
+- 服务器按样本标识去重，支持分批上传、断点续传和删除同步。锁屏无法读取时保留进度，后台刷新由 iOS 调度。
 
-### 从 v0.3.1 更新
+### 从 v0.3.2 更新
 
-备份资料库，保留现有 Compose 配置和数据卷。使用固定版本时将镜像改为 `ghcr.io/mjason/onehealth:v0.3.2`，执行 `docker compose pull` 和 `docker compose up -d`。下次向助理提问时会自动整理旧摘要，可能额外调用一次 DeepSeek。无需清空对话或重新安装快捷指令。
+备份资料库，保留 Compose 配置和数据卷。固定镜像版本时改用 `ghcr.io/mjason/onehealth:v0.4.0`，执行 `docker compose pull` 和 `docker compose up -d`。已有快捷指令可继续使用。
+
+使用 Bridge 还需将 `/apple/bridge` 和 `/apple/bridge-pair` 转发到上传端口（默认 8732）。iPhone 端需自行用 Xcode 签名安装。本次仅在模拟器验证客户端，未提供签名 IPA。详见 [配置说明](https://github.com/mjason/onehealth/blob/v0.4.0/README.md)。
 
 ### 安装
 
@@ -18,7 +19,7 @@ OneHealth Web 自托管个人健康资料库，支持 Apple 健康导入、快�
 在线部署可使用 [GitHub Packages](https://github.com/mjason/onehealth/pkgs/container/onehealth) 的多架构镜像和仓库的 [compose.yaml](https://raw.githubusercontent.com/mjason/onehealth/main/compose.yaml)。
 
 ```sh
-docker pull ghcr.io/mjason/onehealth:v0.3.2
+docker pull ghcr.io/mjason/onehealth:v0.4.0
 ```
 
 离线部署请下载对应平台的 Docker 镜像和 compose.yaml。Intel / AMD 选 amd64，Apple Silicon 和 ARM 服务器选 arm64。可使用 SHA256SUMS 校验。

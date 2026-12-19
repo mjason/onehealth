@@ -1511,3 +1511,4 @@ input {accent-color:var(--green)}
   .source-tools{padding:4px 5px 4px 12px}
   .line-no::before{font-size:11px}
 }
+.hub section.bridge-panel{grid-column:1/-1}

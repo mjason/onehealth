@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap as Map, fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 #[path = "apple.rs"]
 mod apple;
+#[path = "bridge.rs"]
+pub(crate) mod bridge;
 #[path = "insights.rs"]
 mod insights;
 #[path = "recap.rs"]
@@ -301,7 +303,8 @@ fn index_pulse(root: &Path, samples: &Map<NaiveDate, Map<i64, f64>>) -> Result<(
     Ok(())
 }
 pub fn heart_rate(root: &Path, date: NaiveDate) -> Result<Vec<Value>> {
-    let rows: Map<i64, f64> = load(&root.join(format!("heart-rate/{date}.json")))?;
+    let native=root.join(format!("bridge/pulse/{date}.json"));
+    let rows: Map<i64, f64> = if native.is_file() {load(&native)?} else {load(&root.join(format!("heart-rate/{date}.json")))?};
     Ok(rows
         .into_iter()
         .filter(|(ms, _)| {
@@ -406,6 +409,7 @@ pub fn run(root: &Path, input: Option<&Path>) -> Result<()> {
         }
     }
     b.apply(&mut h);
+    bridge::apply(root, &mut h)?;
     let dir = root.join("coros");
     let db: Value = load(&dir.join("coros.json"))?;
     let mut loads = json!({});

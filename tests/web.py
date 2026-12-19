@@ -28,13 +28,54 @@ def test():
     request('/apple/daily',status=401)
     key=json.loads(request('/api/control/pair',{}))['key']
     assert request('/apple/daily',key=key)==b'new'
+    def status():return json.loads(request('/api/status'))
+    def bridge_code():
+        ticket=json.loads(request('/api/control/bridge-qr',{}))
+        assert ticket['url'].startswith('http://vpn.test:18742/apple/bridge#')
+        return {'nonce':ticket['url'].split('#')[1]}
+    code=bridge_code()
+    request('/apple/install',code,status=410)
+    token=json.loads(request('/apple/bridge-pair',code))['token']
+    request('/apple/bridge-pair',code,status=410)
+    request('/apple/bridge',{},status=401,key=token)
+    assert request('/apple/bridge',key=token)==b'OH_BRIDGE_1'
+    request('/apple/bridge',key=key,status=401)
+    assert request('/apple/daily',key=key)==b'new'
+    assert status()['paired'] and status()['bridgePaired']
+    day='2025-06-02'
+    at=1748865600000
+    def sample(uid,kind,value):
+        return dict(id=uid*32,kind=kind,start=at,end=at+60000,value=value)
+    def bridge(samples=[],deleted=[],finish=False,status=200):
+        data=dict(samples=samples,deleted=deleted,finish=finish)
+        return request('/apple/bridge',data,key=token,status=status)
+    bridge([sample('c','Fake',1)],status=422)
+    bridge([sample('g','StepCount',1)],status=422)
+    bridge([sample('e','StepCount',1)],finish=True,status=422)
+    additions=[sample('a','StepCount',123),sample('b','HeartRate',81),sample('c','SleepAnalysis',3),sample('d','HeartRateVariabilitySDNN',44)]
+    for _ in range(2):
+        assert bridge(additions)==b'OH_OK'
+    assert status()['bridgePending']
+    bridge(finish=True)
+    assert status()['bridgeLast'] and not status()['bridgePending']
+    assert json.loads(request('/api/heart-rate/'+day))['points']==[[at,81]]
+    summary=json.loads(request('/api/overview'))
+    assert summary['daily'][day]['步数']==123 and summary['daily'][day]['HRV']==44
+    bridge(deleted=[a['id'] for a in additions])
+    bridge(finish=True)
+    assert json.loads(request('/api/heart-rate/'+day))['points']==[]
+    assert '步数' not in json.loads(request('/api/overview'))['daily'].get(day,{})
+    request('/api/control/bridge-revoke',{})
+    request('/apple/bridge',key=token,status=401)
+    assert request('/apple/daily',key=key)==b'new'
+    assert not status()['bridgePaired'] and status()['paired']
+    print('Bridge independent pairing, validation, persistence, retry, deletion and revocation passed',flush=True)
     def qr():
         ticket=json.loads(request('/api/control/qr',{}))
         assert ticket['qr'] and ticket['url'].startswith('http://vpn.test:18742/apple/install#')
         return {'nonce':ticket['url'].split('#')[1]}
     old=qr()
     nonce=qr()
-    def status():return json.loads(request('/api/status'))
     assert status()['applePhase']=='scan'
     request('/apple/install',old,status=410)
     request('/apple/install')

@@ -1,6 +1,6 @@
 # OneHealth Web
 
-用 Rust 和 React 构建的自托管个人健康资料库。整合 Apple Watch 健康记录和高驰训练数据，支持跑步分圈、睡眠趋势、快捷指令增量同步、MCP 和可选的 DeepSeek 助理。
+用 Rust 和 React 构建的自托管个人健康资料库。整合 Apple Watch 健康记录和高驰训练数据，支持跑步分圈、睡眠趋势、iPhone 原生与快捷指令增量同步、MCP 和可选的 DeepSeek 助理。
 
 **使用范围**　单用户、可信网络。未启用认证时，能访问服务的人可读写整个资料库。请勿将端口直接发布到互联网。恢复和预测结果仅供个人观察。
 
@@ -22,7 +22,7 @@ docker compose pull
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.3.2`。
+打开 <http://127.0.0.1:8731>。升级时先备份数据卷，在原目录重新执行 pull 和 up 命令。默认跟随 latest。要固定版本，在 .env 中设置 `ONEHEALTH_IMAGE=ghcr.io/mjason/onehealth:v0.4.0`。
 
 从旧版离线部署切换时，保留原 .env 和 health 卷，在原目录将旧 compose.yaml 备份后换成仓库版本。自定义过端口或挂载时先合并更改。
 
@@ -37,7 +37,7 @@ docker load -i onehealth-linux-amd64.tar.gz
 docker compose up -d
 ```
 
-3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.3.2 .` 代替下载和载入镜像。
+3. 打开 <http://127.0.0.1:8731>，进入数据中心。如果从源码构建，可在项目根目录执行 `docker build -t onehealth:v0.4.0 .` 代替下载和载入镜像。
 
 ### 可选配置
 
@@ -80,7 +80,19 @@ OH_DATA 指定私有目录，macOS 默认 ~/Library/Application Support/OneHealt
 - 高驰用于运动和负荷。点「登录高驰」，打开授权链接并返回确认。自动同步开启后，启动时检查、每 6 小时更新，分批拉取训练详情和分圈。高驰缺少记录时可以手动归档，之后恢复重试。避免在旧版同时开自动同步。Rust 直接连接高驰 MCP，沿用当前用户 ~/.coros-mcp-skill-gateway-ts 下的授权缓存。新机器重新登录即可。若有多个地区，可设置 OH_COROS_REGION 为 cn、eu、us 或 global。
 - MCP 默认关闭。选择指标、天数及训练范围后才生成 report.json。stdio 客户端运行 `/绝对路径/onehealth-web --mcp`，OH_DATA 与 Web 服务使用相同目录。HTTP 模式在启动 Web 时提供 OH_MCP_IP（回环、RFC1918 或 100.64.0.0/10 的具体 IPv4）及 ONEHEALTH_TOKEN（至少 32 字符独立随机值），客户端向 http://该地址:8765/mcp 发送 Bearer 令牌。仅在受保护网络内使用。停止共享会删除报告，已读取内容不能收回。
 
-## iPhone 直传
+## OneHealth Bridge（iOS 17 及以上）
+
+可选的 Swift 客户端，只读用户授权的 Apple Watch 来源样本，直接上传到自己的服务器。使用 Bridge 不需要安装快捷指令。原有快捷指令和授权可以保留，确认新客户端同步正常后可停用旧自动化。
+
+1. 使用 v0.4.0 或更新的服务器。将 OH_UPLOAD_URL 设置为手机能访问的上传地址，例如 https://health.example.org/apple 。反向代理需将 /apple/bridge 和 /apple/bridge-pair 原样转发至上传服务（默认 8732），保留 Authorization 请求头，允许 4 MiB 请求体，关闭缓存和敏感日志。推荐使用 HTTPS。明文 HTTP 仅用于可信网络中的本机或内网 IP，仍受系统网络策略限制。
+2. Docker 镜像仅运行服务端。用 Xcode 打开 [OneHealthBridge 工程](Bridge/OneHealthBridge.xcodeproj)，选择 OneHealthBridge 方案。真机使用需选择支持 HealthKit 的签名团队和唯一的 Bundle ID，保留 HealthKit、Background Delivery 和后台刷新能力。本版本提供源码，未分发签名 IPA。
+3. 在网页「数据中心」选择「配对 Bridge」，5 分钟内用 App 扫码或粘贴完整配对链接，核对服务器地址。配对链接仅使用一次，请勿分享。一个服务端仅关联一台 Bridge，重新配对生效后替换旧设备。可在网页独立撤销 Bridge，不影响快捷指令。
+4. 在手机上选择项目并允许读取。支持 37 种数值指标和睡眠分期，手表训练摘要默认关闭，方便继续用高驰记录训练。首次读取最近 7 个自然日，之后按项目保存进度。需要更早记录时选择「补传全部历史」，建议首次保持解锁并接入电源。
+5. App 通过 HealthKit 变化通知、系统后台刷新和回到前台尝试同步。iOS 决定唤醒时机，无法保证固定间隔。锁屏无法读取时保留进度，下次可读时重试。模拟器可验证界面和传输，后台投递及真实手表数据需要真机验证。
+
+原始样本按月存放在资料库的 bridge 目录，备份时请包含整个资料库。按 HealthKit UUID 去重，服务器确认接收后手机才推进进度。HealthKit 返回的删除记录只移除对应的 Bridge 样本，其他来源独立导入的记录仍可能显示。关闭项目或撤销配对不会清除历史资料。
+
+## iPhone 直传（快捷指令）
 
 1. 默认仅本机可访问。在自己的 VPN 上可运行 `OH_BIND=100.64.0.10:8731 ./start.sh`，将示例地址换成服务器实际地址。HTTP 指定具体 IP 时，上传服务默认使用同一 IP 的 8732 端口。也可单独指定 OH_UPLOAD_BIND。使用通配监听、证书模式或设置 OH_UPLOAD_URL 时，未明确指定上传监听地址则上传仍绑定本机。自建 HTTPS 代理时转发 /apple/install、/apple/OneHealth.shortcut、/apple/daily、/apple/history 至上传端口，设置 OH_UPLOAD_URL 为手机能访问的地址，例如 https://health.example.org/apple。保留 Authorization 和 X-OH-Time，关闭缓存和敏感请求日志。
 2. 数据中心选择「扫码配对 iPhone」。二维码在本机生成，请勿分享。5 分钟内扫码并领取一次，复制整段配置，下载后在「文件」打开签名指令并粘贴一次。未出现提示时编辑第一个文本。15 分钟内首次查询日常进度时启用新令牌，原令牌随即失效。刷新二维码会废弃待配对配置，隐藏仅关闭显示。也可手动下载和生成配置，手动重置立即生效。撤销会清除现有和待配对令牌。服务重启清除待配对状态，已生效令牌保留摘要。

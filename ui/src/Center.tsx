@@ -1,6 +1,6 @@
 import {Track} from "./Track.js";
 import { useState, useEffect, useRef } from "./react.js";
-import { Download, Upload, Watch, Network, Footprints } from "./icons.js";
+import { Activity, Download, Upload, Watch, Network, Footprints } from "./icons.js";
 const fineAccess = [
   ["heartRate","Apple Watch 原始心率"],
   ["sleep","睡眠阶段与时间"],
@@ -19,6 +19,10 @@ type Issue = {
 };
 type Status = {
   paired: boolean;
+  bridgePaired: boolean;
+  bridgePhase?: "scan"|"claimed"|"expired";
+  bridgePending: boolean;
+  bridgeLast?: string;
   applePhase?: "scan" | "claimed" | "expired";
   appleEvent?: string;
   appleNext?: { at:number; historyPending:boolean };
@@ -58,7 +62,7 @@ const empty: Scope = { days: 30, metrics: [], workouts: false };
 type Feedback = { text:string; error:boolean };
 const completed:Record<string,string>={
   "apple-now":"已解除间隔限制，请在解锁的 iPhone 上运行 OneHealth Web",
-  rebuild:"健康指标已重新计算",pair:"上传令牌已生成",revoke:"已撤销 iPhone 配对",
+  "bridge-revoke":"已撤销 Bridge 的上传权限",rebuild:"健康指标已重新计算",pair:"上传令牌已生成",revoke:"已撤销 iPhone 配对",
   "login-finish":"已连接高驰",pause:"已归档该记录",restore:"已恢复重试",
   scope:"已保存共享范围",auto:"已开启高驰自动同步"
 };
@@ -116,7 +120,7 @@ export function Center({
         if (closed) return;
         setOffline(false);
         set(data);
-        if(data.applePhase!=="scan")setQr(null);
+        if(!task)setQr(prev=>prev&&(prev.bridge?data.bridgePhase:data.applePhase)==="scan"?prev:null);
         if (first) {
           edit(data.scope || empty);
           first = false;
@@ -149,6 +153,8 @@ export function Center({
       !confirm(name==="qr"?"新指令首次连接成功后，旧指令将失效。继续配对吗？":"重置后，原快捷指令需要更换令牌。继续吗？")
     )
       return;
+    if(name==="bridge-qr"&&s?.bridgePaired&&!confirm("新设备连接成功后，原 Bridge 将失效。继续吗？"))return;
+    if(name==="bridge-revoke"&&!confirm("停止 Bridge 上传？已保存的数据和快捷指令配对将保留。"))return;
     wait(name);
     say(null);
     try {
@@ -160,11 +166,11 @@ export function Center({
       if (!res.ok)
         throw Error(errors[res.status] || "操作失败，请检查服务和配置");
       const v = await res.json();
-      if(name==="qr"){show("");setLeft(300);setQr({path:v.qr,size:v.size,until:Date.now()+300000});}
-      if(name==="pair"||name==="revoke")setQr(null);
+      if(name==="qr"||name==="bridge-qr"){show("");setLeft(300);setQr({url:v.url,bridge:name==="bridge-qr",path:v.qr,size:v.size,until:Date.now()+300000});}
+      if(name==="pair"||name==="revoke"||name==="bridge-revoke")setQr(null);
       if (v.key) show(v.key);
       if (name === "revoke") show("");
-      if (v.url && name!=="qr") link(v.url);
+      if (v.url && name!=="qr" && name!=="bridge-qr") link(v.url);
       if (name === "login-finish") link("");
       const text=name==="auto"&&!(data as {enabled:boolean}).enabled?"已关闭高驰自动同步":
         name==="scope"&&data===null?"已停止 MCP 数据共享":completed[name];
@@ -207,6 +213,25 @@ export function Center({
       {msg&&<Notice message={msg} close={()=>say(null)}/>}
       {offline&&<p role="status">连接中断，正在重试…</p>}
       <div className="hub">
+        <section className="bridge-panel">
+          <h2><Activity/>OneHealth Bridge</h2>
+          <p>通过 iPhone 同步 Apple Watch 数据。配对后在 App 授予读取权限，锁屏期间未读取的记录会在下次运行时补传。</p>
+          <div className="sync-guide" role="status">
+            <strong>{s.bridgePhase==="scan"?"等待 Bridge 扫码":s.bridgePhase==="claimed"?"已领取，等待设备连接":s.bridgePaired?"iPhone 已连接":"尚未连接 Bridge"}</strong>
+            <span>{s.bridgePending?"已接收分批数据，等待本次同步完成":s.bridgeLast?"最近完成同步　"+s.bridgeLast:"与快捷指令分别授权，可独立撤销。"}</span>
+          </div>
+          {s.local?<p>请先配置手机能访问的 OH_UPLOAD_URL。</p>:<div>
+            <button className="pick" disabled={locked} onClick={()=>act("bridge-qr")}>{qr?.bridge?"刷新二维码":s.bridgePaired?"重新配对 Bridge":"配对 Bridge"}</button>
+            {qr?.bridge&&<button onClick={()=>setQr(null)}>隐藏</button>}
+            {(s.bridgePaired||s.bridgePhase==="claimed"||s.bridgePhase==="scan")&&<button disabled={locked} onClick={()=>act("bridge-revoke")}>撤销配对</button>}
+          </div>}
+          {qr?.bridge&&<div ref={scanBox} className="pair-box">
+            <svg style={{width:qr.size*Math.floor(268/qr.size),maxWidth:"100%"}} role="img" aria-label="Bridge 配对二维码" viewBox={"0 0 "+qr.size+" "+qr.size} shapeRendering="crispEdges"><path d={qr.path} fill="#000"/></svg>
+            <strong>用 Bridge 扫码 · {Math.floor(left/60)}:{String(left%60).padStart(2,"0")}</strong>
+            <button onClick={async()=>{try{await navigator.clipboard.writeText(qr.url);say({text:"已复制一次性配对链接，请在 Bridge 中粘贴",error:false})}catch{say({text:"浏览器无法复制，请直接扫描二维码",error:true})}}}>复制配对链接</button>
+            <small>打开 iPhone 上的 OneHealth Bridge，选择「扫描配对码」。请核对服务器地址，勿分享二维码。</small>
+          </div>}
+        </section>
         <section>
           <h2>
             <Upload />
@@ -265,10 +290,10 @@ export function Center({
           {s.local?<p>扫码配对需要手机可访问的上传地址。请设置 OH_BIND 为服务器的 VPN 地址，或单独配置 OH_UPLOAD_BIND / OH_UPLOAD_URL。</p>:<>
             <div><button className="pick scan" disabled={locked} onClick={()=>act("qr")}>
               <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 9v3h3v3M15 9v2M9 15h2"/></svg>
-              {qr?"刷新二维码":"扫码配对 iPhone"}</button>
-              {qr&&<button onClick={()=>setQr(null)}>隐藏</button>}
+              {qr&&!qr.bridge?"刷新二维码":"扫码配对 iPhone"}</button>
+              {qr&&!qr.bridge&&<button onClick={()=>setQr(null)}>隐藏</button>}
             </div>
-            {qr&&<div ref={scanBox} className="pair-box">
+            {qr&&!qr.bridge&&<div ref={scanBox} className="pair-box">
               <svg style={{width:qr.size*Math.floor(268/qr.size),maxWidth:"100%"}} role="img" aria-label="iPhone 配对二维码" viewBox={"0 0 "+qr.size+" "+qr.size} shapeRendering="crispEdges"><path d={qr.path} fill="#000"/></svg>
               <strong>用 iPhone 相机扫码 · {Math.floor(left/60)}:{String(left%60).padStart(2,"0")}</strong>
               <small>领取后复制整段配置，下载指令并粘贴一次。请勿分享二维码，重新生成会使上一份待配对配置失效。</small>

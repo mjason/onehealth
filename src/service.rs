@@ -60,6 +60,7 @@ pub struct Service {
     pub(crate) root: PathBuf,
 
     pub(crate) ingest: SocketAddr,
+    pub(crate) bridge_ticket: Mutex<Option<pairing::Ticket>>,
     pub(crate) ticket: Mutex<Option<pairing::Ticket>>,
     pub(crate) apple_event: Mutex<Option<String>>,
     apple_force: AtomicBool,
@@ -108,6 +109,7 @@ impl Service {
             root,
             ingest,
             ticket: Mutex::new(None),
+            bridge_ticket: Mutex::new(None),
             apple_event: Mutex::new(None),
             apple_force: AtomicBool::new(false),
             writer: Mutex::new(()),
@@ -367,6 +369,12 @@ pub async fn init(s: Shared) -> Result<(), Error> {
         }
     });
     let ingest = Router::new()
+        .route(
+            "/apple/bridge",
+            get(bridge_check)
+                .post(bridge_upload)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/apple/{kind}", get(checkpoint).post(push))
         .layer(middleware::from_fn_with_state(s.clone(), authenticate))
         .merge(pairing::routes())
@@ -452,6 +460,21 @@ async fn authenticate(State(s): State<Shared>, req: Request, next: Next) -> Resp
                 record("未收到完整令牌，请检查指令首个文本及反向代理的 Authorization 请求头");
         }
         return Code::UNAUTHORIZED.into_response();
+    }
+    if req.uri().path() == "/apple/bridge" {
+        let mut lock = s.svc.bridge_ticket.lock().await;
+        let digest = Sha256::digest(key.as_bytes());
+        let path = s.svc.root.join("bridge.sha256");
+        if req.method() == "GET" && lock.as_ref().is_some_and(|t| t.valid(key, true)) {
+            if let Err(code) = put(path, &digest).await {
+                return code.into_response();
+            }
+            *lock = None;
+        } else if !bool::from(fs::read(path).await.unwrap_or_default().ct_eq(&digest)) {
+            return Code::UNAUTHORIZED.into_response();
+        }
+        drop(lock);
+        return next.run(req).await;
     }
     {
         let mut lock = s.svc.ticket.lock().await;
@@ -543,9 +566,56 @@ async fn upload(State(s): State<Shared>, Path(ext): Path<String>, body: Body) ->
         .await
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
 }
+async fn bridge_check() -> &'static str {
+    "OH_BRIDGE_1"
+}
+
+async fn bridge_upload(
+    State(s): State<Shared>,
+    Json(batch): Json<engine::bridge::Batch>,
+) -> Api<&'static str> {
+    if !batch.valid() {
+        return Err(Code::UNPROCESSABLE_ENTITY);
+    }
+    tokio::spawn(async move {
+        let svc = &s.svc;
+        let _guard = svc.writer.try_lock().map_err(|_| Code::CONFLICT)?;
+        let root = svc.root.clone();
+        let dirty = root.join("bridge/dirty");
+        if batch.finish {
+            if dirty.is_file() {
+                svc.run(None).await?;
+                fs::remove_file(dirty).await.map_err(io)?;
+            }
+            put(
+                root.join("bridge.last"),
+                chrono::Local::now()
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await?;
+        } else {
+            tokio::task::spawn_blocking(move || engine::bridge::store(&root, batch))
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+        }
+        Ok("OH_OK")
+    })
+    .await
+    .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+}
 async fn status(State(s): State<Shared>) -> Json<Value> {
     let svc = &s.svc;
     let scope = read(svc.root.join("scope.json")).await;
+    let bridge_phase = svc
+        .bridge_ticket
+        .lock()
+        .await
+        .as_ref()
+        .map(pairing::Ticket::phase);
+    let bridge_last = fs::read_to_string(svc.root.join("bridge.last")).await.ok();
     let phase = svc.ticket.lock().await.as_ref().map(pairing::Ticket::phase);
     let event = svc.apple_event.lock().await.clone();
     let daily = svc.cursor("daily").await;
@@ -556,7 +626,7 @@ async fn status(State(s): State<Shared>) -> Json<Value> {
         Some(json!({"at":r.checked+APPLE_INTERVAL,"historyPending":decision=="OH_HISTORY"}))
     });
     Json(
-        json!({"applePhase":phase,"appleEvent":event,"mcpIp":env::var("OH_MCP_IP").ok(),"daily":daily,"history":history,"appleNext":next,"appleForce":force,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
+        json!({"bridgePhase":bridge_phase,"bridgePaired":svc.root.join("bridge.sha256").is_file(),"bridgeLast":bridge_last,"bridgePending":svc.root.join("bridge/dirty").is_file(),"applePhase":phase,"appleEvent":event,"mcpIp":env::var("OH_MCP_IP").ok(),"daily":daily,"history":history,"appleNext":next,"appleForce":force,"paired":svc.root.join("upload.sha256").exists(),"address":pairing::address(svc.ingest),"local":!pairing::reachable(&pairing::address(svc.ingest)),"auto":svc.root.join("auto").exists(),"busy":svc.writer.try_lock().is_err(),"syncing":svc.coros_lock.try_lock().is_err(),"scope":scope,"coros":svc.last.lock().await.clone(),"progress":read(svc.root.join("coros/progress.json")).await,"stage":fs::read_to_string(svc.root.join("progress.txt")).await.unwrap_or_default()}),
     )
 }
 async fn control(
@@ -583,7 +653,15 @@ async fn control(
             }
             svc.apple_force.store(true, Ordering::Relaxed);
         }
-        "qr" => return pairing::start(svc).await,
+        "qr" | "bridge-qr" => return pairing::start(svc, action == "bridge-qr").await,
+        "bridge-revoke" => {
+            let mut lock = svc.bridge_ticket.lock().await;
+            *lock = None;
+            let p = svc.root.join("bridge.sha256");
+            if p.exists() {
+                fs::remove_file(p).await.map_err(io)?;
+            }
+        }
         "pair" => {
             let mut lock = svc.ticket.lock().await;
             *lock = None;

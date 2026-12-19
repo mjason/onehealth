@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{BufReader, Read},
 };
-const METRICS: &[(&str, &str, &str, &str)] = &[
+pub(super) const METRICS: &[(&str, &str, &str, &str)] = &[
     ("StepCount", "步数", "count", "sum"),
     ("ActiveEnergyBurned", "活动能量", "kcal", "sum"),
     ("BasalEnergyBurned", "静息能量", "kcal", "sum"),
@@ -127,7 +127,7 @@ impl Builder {
     pub(super) fn valid(&self) -> bool {
         self.h.count > 0 || !self.h.sleep_segments.is_empty()
     }
-    fn add(
+    pub(super) fn add(
         &mut self,
         label: &str,
         s: &str,
@@ -301,7 +301,7 @@ impl Builder {
         }
         Ok(())
     }
-    fn finish(mut self) -> History {
+    pub(super) fn finish(mut self) -> History {
         self.h.watch_only = true;
         for (d, g) in self.groups {
             for (k, b) in g {
