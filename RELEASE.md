@@ -1,3 +1,20 @@
+## v0.5.1
+
+### 助理页面布局修复
+
+- **修复 `/assistant` 页面横向溢出**：`coach_profile` 工具保存档案后返回较长摘要，此前 `.module-receipt` 回执按钮因 `white-space: nowrap` 撑宽页面导致横向溢出；现改为自动换行与两行截断（悬停可查看完整摘要），同时为 `.messages` 与 `.messages > *` 增加横向约束。
+- **移动端窄屏适配加固**：`/assistant/profile` 标签栏支持窄屏横向平滑滚动，档案卡片、配额网格与动作示范搜索栏补齐 `min-width: 0` 防止长文本撑破容器。
+
+### 从 v0.5.0 更新
+
+保留 Compose 配置和数据卷，镜像版本更新为 `ghcr.io/mjason/onehealth:v0.5.1`，执行 `docker compose pull` 和 `docker compose up -d`。
+
+```sh
+docker pull ghcr.io/mjason/onehealth:v0.5.1
+```
+
+---
+
 ## v0.5.0
 
 ### 自适应 AI 教练、NSCA-CSCS 指南库与个人档案表

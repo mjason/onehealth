@@ -1181,14 +1181,15 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
             if(call.tool==="coach_profile"){
               const rec=call.result as {saved?:string;summary?:string}|null;
               if(rec?.saved!=="profile")return null;
-              return <button key={n} className="module-receipt" onClick={()=>setPanel("profile")}>
-                <Database/> {rec.summary||"已更新个人健康与训练档案"} <ChevronRight/>
+              const summary=rec.summary||"已更新个人健康与训练档案";
+              return <button key={n} className="module-receipt" title={summary} onClick={()=>setPanel("profile")}>
+                <Database/><span className="receipt-text">{summary}</span><ChevronRight/>
               </button>
             }
             const name=call.module,receipt=call.result as {saved?:string;version?:number}|null;
             if(!name||receipt?.saved!=="lib/"+name||!receipt.version||!(modules[name]?.version>=receipt.version))return null;
             return <button key={n} className="module-receipt" onClick={()=>{selectModule(name);setPanel("code")}}>
-              <Database/> 已入库 <code>{receipt.saved}</code> v{receipt.version} <ChevronRight/>
+              <Database/><span className="receipt-text">已入库 <code>{receipt.saved}</code> v{receipt.version}</span><ChevronRight/>
             </button>
           })}
           {h.context?.stopped&&<small>已停止生成</small>}
