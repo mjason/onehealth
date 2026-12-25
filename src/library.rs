@@ -22,6 +22,124 @@ pub struct Entry {
     last_used: Option<String>,
 }
 pub type Registry = BTreeMap<String, Entry>;
+// Extract exported function signatures from ESM source so callers can see
+// parameter order and defaults even when a module lacks JSDoc comments.
+pub fn signatures(source: &str) -> Vec<String> {
+    use oxc::{
+        allocator::Allocator,
+        ast::ast::{BindingPattern, Declaration, Expression, Statement},
+        parser::Parser,
+        span::SourceType,
+    };
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    let format_params = |start: u32, end: u32| -> String {
+        let raw = source
+            .get(start as usize..end as usize)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wrapped = if raw.starts_with('(') && raw.ends_with(')') {
+            raw
+        } else {
+            format!("({raw})")
+        };
+        if wrapped.chars().count() > 100 {
+            format!("{}…)", wrapped.chars().take(98).collect::<String>())
+        } else {
+            wrapped
+        }
+    };
+    let mut out = Vec::new();
+    for stmt in &parsed.program.body {
+        let Statement::ExportDeclaration(export) = stmt else {
+            continue;
+        };
+        match &export.declaration {
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    out.push(format!(
+                        "{}{}",
+                        id.name,
+                        format_params(f.params.span.start, f.params.span.end)
+                    ));
+                }
+            }
+            Declaration::VariableDeclaration(var) => {
+                for decl in &var.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        continue;
+                    };
+                    let params = match &decl.init {
+                        Some(Expression::ArrowFunctionExpression(f)) => {
+                            Some(format_params(f.params.span.start, f.params.span.end))
+                        }
+                        Some(Expression::FunctionExpression(f)) => {
+                            Some(format_params(f.params.span.start, f.params.span.end))
+                        }
+                        _ => None,
+                    };
+                    if let Some(p) = params {
+                        out.push(format!("{}{}", id.name, p));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// Lightweight catalog injected into turn metadata so the assistant immediately
+// knows what saved modules exist without a blind index lookup.
+pub fn catalog(reg: &Registry) -> Value {
+    if reg.is_empty() {
+        return json!([]);
+    }
+    if reg.len() <= 16 {
+        let detailed: Vec<Value> = reg
+            .iter()
+            .map(|(name, e)| {
+                let sigs = signatures(&e.source);
+                let mut item = json!({
+                    "name": name,
+                    "path": format!("./{name}.js"),
+                    "description": e.description,
+                });
+                if !sigs.is_empty() {
+                    item["functions"] = json!(sigs);
+                } else {
+                    item["exports"] = json!(e.exports);
+                }
+                item
+            })
+            .collect();
+        let v = Value::Array(detailed);
+        if v.to_string().len() <= 2400 {
+            return v;
+        }
+    }
+    if reg.len() <= 40 {
+        let compact: Vec<Value> = reg
+            .iter()
+            .map(|(name, e)| {
+                json!({
+                    "name": name,
+                    "path": format!("./{name}.js"),
+                    "description": e.description.chars().take(80).collect::<String>(),
+                })
+            })
+            .collect();
+        return Value::Array(compact);
+    }
+    json!({
+        "count": reg.len(),
+        "names": reg.keys().collect::<Vec<_>>(),
+        "index": "./index.js"
+    })
+}
+
 // A derived file, never a second source of truth. A lookup cannot evaluate
 // module initializers. Each import is deferred until the caller selects it.
 pub fn index_js(modules: &Value) -> String {
@@ -41,8 +159,9 @@ pub fn index_js(modules: &Value) -> String {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        let sigs = signatures(source);
         let item = json!({"name":name,"path":format!("./{name}.js"),"version":m["version"],
-            "description":m["description"],"exports":m["exports"],"jsdoc":docs});
+            "description":m["description"],"exports":m["exports"],"signatures":sigs,"jsdoc":docs});
         let mut row = item.to_string();
         row.pop(); // append a lazy function to the serialized metadata object
         index.push_str(&format!(
@@ -95,8 +214,8 @@ impl Proposal {
             "请提供简短用途与完整模块源码"
         );
         ensure!(
-            p.name != "index",
-            "index.js 是自动维护的代码库入口，请换一个模块名"
+            p.name != "index" && p.name != "guides",
+            "index.js 和 guides.js 是系统内置入口，请换一个模块名"
         );
         let old = reg.get(&p.name);
 
@@ -186,29 +305,28 @@ pub fn publication_request(question: &str) -> bool {
 }
 
 pub fn unconfirmed(text: &str) -> bool {
-    let t = text.to_lowercase();
-    ["模块", "代码库", "可复用", "lib/", "module", "入库"]
-        .iter()
-        .any(|k| t.contains(k))
-        && [
-            "已保存",
-            "已创建",
-            "已发布",
-            "已写入",
-            "已存入",
-            "已入库",
-            "已更新",
-            "已将",
-            "已把",
-            "保存成功",
-            "创建成功",
-            "保存好了",
-            "发布成功",
-            "saved",
-            "published",
-        ]
-        .iter()
-        .any(|k| t.contains(k))
+    let module_terms = ["模块", "代码库", "可复用", "lib/", "module", "入库"];
+    let save_terms = [
+        "已保存",
+        "已创建",
+        "已发布",
+        "已写入",
+        "已存入",
+        "已入库",
+        "已更新",
+        "已将",
+        "已把",
+        "保存成功",
+        "创建成功",
+        "保存好了",
+        "发布成功",
+        "saved",
+        "published",
+    ];
+    text.split(['\n', '。', '！', '!', '；', ';']).any(|seg| {
+        let t = seg.to_lowercase();
+        module_terms.iter().any(|k| t.contains(k)) && save_terms.iter().any(|k| t.contains(k))
+    })
 }
 
 #[derive(Default)]
@@ -235,9 +353,10 @@ impl Loader {
         use boa_engine::{JsValue, js_string, property::Attribute};
         let factory = ctx.eval(Source::from_bytes(include_str!("library-fs.js")))?;
         let files = JsValue::from_json(&json!(self.files), ctx)?;
+        let guides = JsValue::from_json(&json!(crate::guides::files()), ctx)?;
         let fs = factory.as_callable().expect("fs factory").call(
             &JsValue::undefined(),
-            &[files],
+            &[files, guides],
             ctx,
         )?;
         ctx.register_global_property(js_string!("fs"), fs, Attribute::empty())
@@ -247,7 +366,10 @@ impl Loader {
             .borrow()
             .keys()
             .filter_map(|file| {
-                if file == "index.js" {
+                if matches!(
+                    file.as_str(),
+                    "index.js" | "guides.js" | "node:fs" | "node:fs/promises"
+                ) {
                     return None;
                 }
                 file.strip_suffix(".js").map(|name| format!("lib/{name}"))
@@ -263,6 +385,7 @@ impl ModuleLoader for Loader {
         ctx: &RefCell<&mut Context>,
     ) -> JsResult<Module> {
         let path = request.specifier().to_std_string_escaped();
+        let guides_src;
         let (file, src) = match path.as_str() {
             "node:fs" | "fs" => (
                 "node:fs".into(),
@@ -272,6 +395,10 @@ impl ModuleLoader for Loader {
                 "node:fs/promises".into(),
                 "export default fs.promises; export const {readFile,readdir,stat}=fs.promises;",
             ),
+            "guides" | "guides.js" | "./guides.js" | "./guides" => {
+                guides_src = crate::guides::module_js();
+                ("guides.js".into(), guides_src.as_str())
+            }
             _ => {
                 let name = path
                     .strip_prefix("lib/")
@@ -389,5 +516,82 @@ mod tests {
         record(&mut reg, &["lib/scale".to_owned()]);
         assert_eq!(reg["scale"].uses, 1);
         assert!(reg["scale"].last_used.is_some());
+    }
+    #[test]
+    fn signatures_and_catalog_expose_function_params_without_jsdoc() {
+        let src = r#"
+export const DEFAULT = [1, 2];
+export function median(a) { return a[0]; }
+export function zonesForDay(series, maxHr, days = 7) { return { series, maxHr, days }; }
+export const pace = (km, sec) => sec / km;
+export const inc = x => x + 1;
+"#;
+        assert_eq!(
+            signatures(src),
+            vec![
+                "median(a)",
+                "zonesForDay(series, maxHr, days = 7)",
+                "pace(km, sec)",
+                "inc(x)"
+            ]
+        );
+        let mut reg = Registry::new();
+        assert_eq!(catalog(&reg), json!([]));
+        reg.insert(
+            "hr_zones".into(),
+            Entry {
+                description: "心率分区计算".into(),
+                source: src.into(),
+                version: 1,
+                exports: vec!["median".into(), "zonesForDay".into()],
+                test: "return true".into(),
+                updated: "2026-12-20T00:00:00Z".into(),
+                uses: 0,
+                last_used: None,
+            },
+        );
+        let cat = catalog(&reg);
+        assert_eq!(cat[0]["name"], "hr_zones");
+        assert_eq!(cat[0]["path"], "./hr_zones.js");
+        assert_eq!(cat[0]["functions"][1], "zonesForDay(series, maxHr, days = 7)");
+        let idx = index_js(&json!(reg));
+        assert!(idx.contains("zonesForDay(series, maxHr, days = 7)"));
+    }
+    #[test]
+    fn built_in_guides_are_readable_without_polluting_module_imports() {
+        let data = json!({"modules":{}});
+        let loader = Loader::new(&data);
+        let result = eval::execute_in(
+            &data,
+            r#"
+            import fs from "node:fs";
+            import { guides, readGuide, searchGuides, exerciseDemo, exerciseDemos } from "./guides.js";
+            const list = fs.readdirSync("guides");
+            const viaFs = fs.readFileSync("guides/resistance-plyo-speed.md", "utf8");
+            const viaHelper = readGuide("resistance-plyo-speed");
+            const viaItem = guides.find(g => g.id === "recovery-readiness-load").read();
+            const search = searchGuides(/2-for-2|工休比/);
+            const demo = exerciseDemo("保加利亚分腿蹲");
+            const custom = exerciseDemos(["单腿 RDL", "土耳其起立", "硬拉", "屈膝提踵"]);
+            let blocked = false;
+            try { fs.readFileSync("guides/../index.js", "utf8"); } catch { blocked = true; }
+            export default [
+                list.length === 8,
+                fs.statSync("guides").isDirectory(),
+                viaFs === viaHelper && viaFs.includes("2-for-2"),
+                viaItem.includes("10 分钟热身检验法"),
+                search.length >= 2,
+                demo.curated && demo.youtube.startsWith("https://www.youtube.com/results?search_query=Bulgarian"),
+                custom[0].curated && !custom[1].curated && !custom[2].curated && custom[3].name === "屈膝提踵",
+                blocked
+            ];
+            "#,
+            Some(0),
+            loader.clone(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(result, json!([true, true, true, true, true, true, true, true]));
+        assert!(loader.imports().is_empty());
     }
 }

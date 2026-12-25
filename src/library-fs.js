@@ -1,17 +1,26 @@
 // Node-style read operations on a per-evaluation snapshot. No path is ever
 // resolved against the server's filesystem.
-(files => {
+((files, guides = {}) => {
   const fail = (code, path) => { throw Object.assign(new Error(code + ": " + path), {code, path}); };
-  function key(path) {
+  function resolve(path) {
     if (typeof path !== "string") throw new TypeError("需要字符串路径");
     if (!path || path.startsWith("/") || path.includes("\\") || path.includes("\0") || path.includes(":"))
       fail("EACCES", path);
     const parts = path.split("/").filter(x => x && x !== ".");
+    if (parts.includes("..")) fail("EACCES", path);
+    if (parts[0] === "guides") {
+      if (parts.length === 1) return {dir: true, store: guides, file: ""};
+      if (parts.length > 2) fail("EACCES", path);
+      const file = parts[1];
+      if (!Object.hasOwn(guides, file)) fail("ENOENT", path);
+      return {dir: false, store: guides, file};
+    }
     if (parts[0] === "lib") parts.shift();
-    if (parts.includes("..") || parts.length > 1) fail("EACCES", path);
+    if (parts.length > 1) fail("EACCES", path);
     const file = parts[0] || "";
-    if (file && !Object.hasOwn(files, file)) fail("ENOENT", path);
-    return file;
+    if (!file) return {dir: true, store: files, file: ""};
+    if (!Object.hasOwn(files, file)) fail("ENOENT", path);
+    return {dir: false, store: files, file};
   }
   function bytes(text) {
     const raw = encodeURIComponent(text).replace(/%([0-9A-F]{2})/g, (_, x) => String.fromCharCode(parseInt(x,16)));
@@ -23,25 +32,27 @@
     return buf;
   }
   function readFileSync(path, options) {
-    const file = key(path);
-    if (!file) fail("EISDIR", path);
+    const entry = resolve(path);
+    if (entry.dir) fail("EISDIR", path);
     const enc = typeof options === "string" ? options : options?.encoding;
-    if (enc == null || enc === "buffer") return bytes(files[file]);
+    const text = entry.store[entry.file];
+    if (enc == null || enc === "buffer") return bytes(text);
     if (!/^utf-?8$/i.test(enc)) fail("ERR_UNKNOWN_ENCODING", enc);
-    return files[file];
+    return text;
   }
   function existsSync(path) {
-    try { key(path); return true; } catch { return false; }
+    try { resolve(path); return true; } catch { return false; }
   }
-  const info = file => ({isFile:()=>!!file, isDirectory:()=>!file, isSymbolicLink:()=>false});
+  const info = isDir => ({isFile:()=>!isDir, isDirectory:()=>isDir, isSymbolicLink:()=>false});
   function statSync(path) {
-    const file = key(path);
-    return {...info(file), size:file ? bytes(files[file]).length : 0};
+    const entry = resolve(path);
+    return {...info(entry.dir), size: entry.dir ? 0 : bytes(entry.store[entry.file]).length};
   }
   function readdirSync(path, options) {
-    if (key(path)) fail("ENOTDIR", path);
-    const names = Object.keys(files).sort();
-    return options?.withFileTypes ? names.map(name=>({name,...info(name)})) : names;
+    const entry = resolve(path);
+    if (!entry.dir) fail("ENOTDIR", path);
+    const names = Object.keys(entry.store).sort();
+    return options?.withFileTypes ? names.map(name=>({name,...info(false)})) : names;
   }
   const api = {readFileSync, existsSync, statSync, readdirSync, promises:{}};
   for (const name of ["readFile","readdir","stat"]) {

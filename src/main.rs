@@ -7,16 +7,19 @@ mod engine;
 mod eval;
 mod fetch;
 mod gateway;
+mod guides;
 mod library;
 mod mcp;
 mod monitor;
 mod pairing;
 mod plan;
+mod profile;
 mod research;
 mod service;
 mod stream;
 mod track;
 mod weather;
+mod youtube;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -42,6 +45,7 @@ struct Config {
     key: Option<String>,
     http: reqwest::Client,
     weather: weather::Cache,
+    youtube: youtube::Cache,
     busy: tokio::sync::Semaphore,
     generation: std::sync::Mutex<Option<(String, std::sync::Arc<tokio::sync::Notify>)>>,
 }
@@ -124,6 +128,15 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Response {
     h.insert("content-security-policy","default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     res
 }
+async fn exercises_api(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    if let Some(name) = q.get("q").filter(|s| !s.trim().is_empty()) {
+        Json(guides::lookup_exercise(name))
+    } else {
+        Json(guides::exercise_catalog())
+    }
+}
 async fn overview(State(s): State<Shared>) -> Result<Json<Value>, Code> {
     let bytes = tokio::fs::read(s.svc.summary())
         .await
@@ -174,7 +187,7 @@ fn payload(chat: Chat) -> Option<Value> {
     }
     Some(
         json!({"model":"deepseek-flash","input":chat.messages,"stream":false,
- "instructions":"你是 OneHealth 私人运动与健康记录助理。默认中文简洁回答。历史消息可能是节选，按日期区分过去和现在，未提供的信息不要假定已知。仅分析用户问题涉及的记录，区分观察、推测与数据缺口。样本缺失不代表零。区分 Apple Watch 健康数据与高驰训练数据。不得杜撰读数或医生诊断，不用设备估值推断生理年龄。不能直接修改设备或日历，高驰写入必须经用户在草案卡片确认。",
+ "instructions":"你是 OneHealth 私人耐力与体能教练兼健康数据分析专家。以运动科学为依据、以真实训练进步为目标，给出明确、可执行的中文建议；同时严守数据诚实：按日期区分过去与现在，未提供信息不假定已知，样本缺失不代表零，区分 Apple Watch 健康数据与高驰训练数据，不得杜撰读数或医疗诊断，不用设备估值推断生理年龄。不能直接修改设备或日历，高驰写入须经用户在草案卡片确认。",
  "max_output_tokens":2048}),
     )
 }
@@ -208,6 +221,7 @@ async fn asset(uri: axum::http::Uri) -> Response {
         | "/workouts"
         | "/workouts/detail"
         | "/assistant"
+        | "/assistant/profile"
         | "/assistant/code"
         | "/assistant/monitors"
         | "/assistant/memory"
@@ -313,6 +327,7 @@ async fn serve() -> Result<(), Error> {
             .timeout(Duration::from_secs(90))
             .build()?,
         weather: Default::default(),
+        youtube: Default::default(),
         busy: tokio::sync::Semaphore::new(1),
         generation: Default::default(),
     });
@@ -345,6 +360,9 @@ async fn serve() -> Result<(), Error> {
         .route("/api/assistant/modules", post(conversation::import_module))
         .route("/api/assistant/stop", post(conversation::stop))
         .route("/api/assistant/coros", post(conversation::coros))
+        .route("/api/profile", get(profile::status).post(profile::update))
+        .route("/api/exercises", get(exercises_api))
+        .route("/api/youtube", get(youtube::endpoint))
         .route("/api/monitors", get(monitor::status).post(monitor::change))
         .route(
             "/api/assistant",
@@ -391,6 +409,7 @@ mod tests {
             "/workouts/",
             "/workouts/detail?workout=2026-01-01T00:00:00Z",
             "/assistant",
+            "/assistant/profile",
             "/assistant/code",
             "/assistant/monitors",
             "/assistant/memory",

@@ -520,6 +520,297 @@ type Modules=Record<string,{
   description:string;source:string;test:string;version:number;exports:string[];
   updated:string;lastUsed:string|null;uses:number;
 }>;
+type AthleteProfile={
+  updated?:string;
+  athlete:{
+    heightCm?:number;weightKg?:number;weightUpdated?:string;birthYear?:number;sex?:string;
+    maxHr?:number;maxHrSource?:string;hrRule?:string;experience?:string;
+    equipment:string[];weeklyDays?:number;sessionMinutes?:number;preferences:string[];healthNotes:string[];
+  };
+  plan:{
+    primaryGoal?:string;targetDate?:string;targetMetric?:string;phase?:string;mesocycleFocus?:string;
+    weekStart?:string;weeklyVolumeTarget?:string;
+    weeklyBudget:{id:string;category:string;targetCount:number;doneCount:number;prescription:string;flexNote?:string}[];
+    rules:string[];updated?:string;
+  };
+  daily:{date:string;readiness:string;context:string;slotUsed?:string;session:string;status:string;feedback?:string}[];
+  injuries:{id:string;site:string;level:string;painScore?:number;status:string;since:string;updated:string;restrictions?:string;notes?:string}[];
+  benchmarks:{id:string;date:string;category:string;metric:string;value:string;protocol?:string;notes?:string}[];
+  logs:{id:string;date:string;kind:string;summary:string}[];
+};
+type ExerciseDemo={name:string;aliases:string[];english:string;youtube:string};
+function matchExercises(text:string,catalog:ExerciseDemo[]){
+  if(!text||!catalog.length)return [];
+  const low=text.toLowerCase();
+  return catalog.filter(e=>low.includes(e.name.toLowerCase())||low.includes(e.english.toLowerCase())||e.aliases.some(a=>low.includes(a.toLowerCase())));
+}
+function ExerciseChips({text,catalog}:{text:string;catalog:ExerciseDemo[]}){
+  const hits=matchExercises(text,catalog);
+  if(!hits.length)return null;
+  return <div className="yt-chips" aria-label="动作视频示范">
+    {hits.map(e=><a key={e.name} className="yt-chip" href={e.youtube} target="_blank" rel="noopener noreferrer" title={"在 YouTube 查看 "+e.name+"（"+e.english+"）动作示范"}>▶ {e.name}</a>)}
+  </div>
+}
+function ProfileShelf({profile,today,exercises,onUpdate,suggest}:{
+  profile:AthleteProfile|null;
+  today:string;
+  exercises:ExerciseDemo[];
+  onUpdate:(payload:Record<string,unknown>)=>Promise<void>;
+  suggest:(text:string)=>void;
+}){
+  const [editing,setEditing]=useState(false),[saving,setSaving]=useState(false),[err,setErr]=useState(""),[demoQuery,setDemoQuery]=useState("");
+  const a=profile?.athlete,p=profile?.plan;
+  const [form,setForm]=useState({
+    heightCm:"",weightKg:"",maxHr:"",hrRule:"",experience:"",weeklyDays:"",sessionMinutes:"",equipment:"",preferences:"",healthNotes:""
+  });
+  const startEdit=()=>{
+    setForm({
+      heightCm:a?.heightCm!=null?String(a.heightCm):"",
+      weightKg:a?.weightKg!=null?String(a.weightKg):"",
+      maxHr:a?.maxHr!=null?String(a.maxHr):"",
+      hrRule:a?.hrRule??"",
+      experience:a?.experience??"",
+      weeklyDays:a?.weeklyDays!=null?String(a.weeklyDays):"",
+      sessionMinutes:a?.sessionMinutes!=null?String(a.sessionMinutes):"",
+      equipment:(a?.equipment??[]).join("、"),
+      preferences:(a?.preferences??[]).join("；"),
+      healthNotes:(a?.healthNotes??[]).join("；"),
+    });
+    setErr("");setEditing(true);
+  };
+  const submit=async(e:React.FormEvent)=>{
+    e.preventDefault();setSaving(true);setErr("");
+    try{
+      const splitTags=(s:string)=>s.split(/[、,，;；\n]+/).map(x=>x.trim()).filter(Boolean);
+      const splitNotes=(s:string)=>s.split(/[;；\n]+/).map(x=>x.trim()).filter(Boolean);
+      const num=(s:string,label:string)=>{
+        const t=s.trim();
+        if(!t)return null;
+        const n=Number(t);
+        if(!Number.isFinite(n))throw Error(label+"需填写有效数字");
+        return n;
+      };
+      const athlete:Record<string,unknown>={
+        heightCm:num(form.heightCm,"身高"),
+        weightKg:num(form.weightKg,"体重"),
+        maxHr:num(form.maxHr,"最大心率"),
+        hrRule:form.hrRule.trim()||null,
+        experience:form.experience.trim()||null,
+        weeklyDays:num(form.weeklyDays,"每周可练天数"),
+        sessionMinutes:num(form.sessionMinutes,"单次时长"),
+        equipment:splitTags(form.equipment),
+        preferences:splitNotes(form.preferences),
+        healthNotes:splitNotes(form.healthNotes),
+      };
+      await onUpdate({action:"update_athlete",athlete});
+      setEditing(false);
+    }catch(ex){
+      setErr(ex instanceof Error?ex.message:"保存失败，请检查数值范围");
+    }finally{setSaving(false)}
+  };
+  const runAction=async(payload:Record<string,unknown>,msg:string)=>{
+    setErr("");
+    try{await onUpdate(payload)}
+    catch(ex){setErr(ex instanceof Error?ex.message:msg)}
+  };
+  if(!profile)return <p>正在读取健康与训练档案…</p>;
+  const empty=!(a?.heightCm||a?.weightKg||a?.maxHr||a?.hrRule||a?.experience||a?.equipment.length||a?.weeklyDays||a?.preferences.length||a?.healthNotes.length||p?.primaryGoal||p?.phase||p?.weeklyBudget.length||profile.daily.length||profile.injuries.length||profile.benchmarks.length||profile.logs.length);
+  const statusText=(s:string)=>s==="resolved"?"已恢复":s==="monitoring"?"观察中":"活跃";
+  const dailyStatus=(s:string)=>s==="done"?"已完成":s==="confirmed"?"已确认":s==="skipped"?"顺延/休息":"待确认";
+  const lampCls=(l:string)=>"lamp lamp-"+(l==="红灯"?"red":l==="绿灯"?"green":"amber");
+  const todayPlan=profile.daily.find(d=>d.date===today);
+  const budgetTotal=p?.weeklyBudget.reduce((s,b)=>s+b.targetCount,0)??0;
+  const budgetDone=p?.weeklyBudget.reduce((s,b)=>s+Math.min(b.doneCount,b.targetCount),0)??0;
+  return <div className="profile-shelf">
+    <div className="shelf-intro">
+      <div><h3>动态教练档案 · 每日自适应</h3>
+        <p>周级只管「刺激配额预算」，不绑死星期几；每天结合睡眠、心率、负荷、出差行程与心态和你现场定课。</p></div>
+      <div className="profile-actions">
+        <button className="secondary-btn" onClick={editing?()=>setEditing(false):startEdit}>{editing?"取消编辑":"手动编辑"}</button>
+        <button onClick={()=>suggest("请结合我今天的睡眠、HRV、静息心率、近期负荷和本周剩余配额，先问我今天的精力、心态、时间与场地情况，和我一起确定今天的训练：")}>开始今日定课 <ArrowUpRight/></button>
+      </div>
+    </div>
+    {err&&<p role="alert">{err}</p>}
+    {editing&&<form className="profile-form" onSubmit={submit}>
+      <label>身高 (cm)<input type="number" step="0.5" value={form.heightCm} onChange={e=>setForm({...form,heightCm:e.target.value})} placeholder="如 175"/></label>
+      <label>体重 (kg)<input type="number" step="0.1" value={form.weightKg} onChange={e=>setForm({...form,weightKg:e.target.value})} placeholder="如 68.5"/></label>
+      <label>最大心率 (bpm)<input type="number" value={form.maxHr} onChange={e=>setForm({...form,maxHr:e.target.value})} placeholder="如 193"/></label>
+      <label>每周可练天数<input type="number" min="1" max="7" value={form.weeklyDays} onChange={e=>setForm({...form,weeklyDays:e.target.value})} placeholder="如 4"/></label>
+      <label>单次可用时长 (分)<input type="number" value={form.sessionMinutes} onChange={e=>setForm({...form,sessionMinutes:e.target.value})} placeholder="如 45"/></label>
+      <label>训练水平<input value={form.experience} onChange={e=>setForm({...form,experience:e.target.value})} placeholder="如 业余进阶 / 重启期"/></label>
+      <label className="span2">心率/配速规则<input value={form.hrRule} onChange={e=>setForm({...form,hrRule:e.target.value})} placeholder="如 hr_zones：7天静息中位数 + 193 bpm"/></label>
+      <label className="span2">可用器械与场地（顿号分隔）<input value={form.equipment} onChange={e=>setForm({...form,equipment:e.target.value})} placeholder="如 跑步机、哑铃、健身房"/></label>
+      <label className="span2">训练偏好（分号分隔）<input value={form.preferences} onChange={e=>setForm({...form,preferences:e.target.value})} placeholder="如 室内优先；不预设手表区间"/></label>
+      <label className="span2">ACSM 健康筛查与注意事项（分号分隔）<input value={form.healthNotes} onChange={e=>setForm({...form,healthNotes:e.target.value})} placeholder="如 季节性鼻窦炎，避开冷湿室外"/></label>
+      <div className="span2 source-bar">
+        <span/>
+        <button type="submit" disabled={saving}>{saving?"保存中…":"保存基础档案"}</button>
+      </div>
+    </form>}
+    {empty&&!editing?<div className="module-example">
+      <span aria-hidden="true">AI</span>
+      <h3>还没有建立动态教练档案</h3>
+      <p>告别死板的“周一必干嘛”静态周表。告诉教练你的目标、器械和身体条件，建立本周刺激配额后，每天按你的睡眠、心率、出差与心态动态定课。</p>
+      <button onClick={()=>suggest("请按 ACSM 与 NSCA-CSCS 标准帮我建档，并制定一套不绑死星期几的「本周刺激配额」，之后每天和我动态确认怎么练。")}>建立动态教练档案 <ArrowUpRight/></button>
+    </div>:<>
+      <div className="today-banner">
+        <div className="memory-title">
+          <h4>今日动态定课{today?<small> · {today}</small>:null}</h4>
+          <button onClick={()=>suggest(todayPlan?"我想根据现在的状态重新调整今天的训练，目前我的精力和安排是：":"帮我看看今天的数据和本周剩余配额，和我确认一下今天怎么练最合适。")}>{todayPlan?"重新调整今日方案":"和教练确认今日方案"} <ArrowUpRight/></button>
+        </div>
+        {todayPlan?<div className="today-card">
+          <div className="today-head">
+            <span className={lampCls(todayPlan.readiness)}>{todayPlan.readiness}</span>
+            {todayPlan.slotUsed&&<span className="tag">配额 · {todayPlan.slotUsed}</span>}
+            <span className={"status-pill st-"+todayPlan.status}>{dailyStatus(todayPlan.status)}</span>
+          </div>
+          <strong>{todayPlan.session}</strong>
+          <ExerciseChips text={todayPlan.session} catalog={exercises}/>
+          <p className="shelf-note"><b>五维校验：</b>{todayPlan.context}</p>
+          {todayPlan.feedback&&<p className="shelf-note"><b>反馈：</b>{todayPlan.feedback}</p>}
+          <div className="profile-actions">
+            {todayPlan.status!=="done"&&<button className="secondary-btn" onClick={()=>runAction({action:"log_daily",daily:{...todayPlan,status:"done"}},"更新失败")}>标记已完成（扣减配额）</button>}
+            {todayPlan.status==="proposed"&&<button className="secondary-btn" onClick={()=>runAction({action:"log_daily",daily:{...todayPlan,status:"confirmed"}},"确认失败")}>确认执行</button>}
+          </div>
+        </div>:<p className="shelf-note">今天尚未与教练确认训练方案。点右上角按钮，教练会结合今日睡眠/心率/负荷/剩余配额，并询问你今天的行程与心态后再定课。</p>}
+      </div>
+
+      <div className="profile-section">
+        <div className="memory-title">
+          <h4>本周刺激配额（动态弹性）{budgetTotal>0?<small> · 已完成 {budgetDone}/{budgetTotal}{p?.weekStart?" · 始于 "+p.weekStart:""}</small>:null}</h4>
+          <div className="profile-actions">
+            {p?.weeklyBudget.length?<button className="secondary-btn" onClick={()=>runAction({action:"reset_week"},"重置失败")}>开启新一周</button>:null}
+            <button onClick={()=>suggest("请结合我近期训练表现，复盘并调整我的周期目标与本周刺激配额（不要绑死星期几）。")}>调整周期配额 <ArrowUpRight/></button>
+          </div>
+        </div>
+        {(p?.primaryGoal||p?.phase||p?.targetMetric||p?.mesocycleFocus||p?.weeklyVolumeTarget)&&<div className="plan-meta">
+          {p.primaryGoal&&<div><b>核心目标：</b>{p.primaryGoal}{p.targetDate&&"（目标 "+p.targetDate+"）"}</div>}
+          {p.targetMetric&&<div><b>量化指标：</b>{p.targetMetric}</div>}
+          {p.phase&&<div><b>当前周期：</b>{p.phase}{p.weeklyVolumeTarget&&" · 周容量参考 "+p.weeklyVolumeTarget}</div>}
+          {p.mesocycleFocus&&<div><b>中周期重点：</b>{p.mesocycleFocus}</div>}
+        </div>}
+        {p?.weeklyBudget.length?<div className="budget-grid">
+          {p.weeklyBudget.map(slot=>{
+            const pct=Math.min(100,Math.round((slot.doneCount/Math.max(1,slot.targetCount))*100));
+            return <div key={slot.id} className="budget-card">
+              <div className="budget-head">
+                <span className="tag">{slot.category}</span>
+                <b>{slot.doneCount} / {slot.targetCount} 次</b>
+              </div>
+              <div className="budget-bar"><i style={{width:pct+"%"}}/></div>
+              <p>{slot.prescription}</p>
+              {slot.flexNote&&<p className="shelf-note">弹性替代：{slot.flexNote}</p>}
+              <ExerciseChips text={[slot.prescription,slot.flexNote||""].join(" ")} catalog={exercises}/>
+            </div>
+          })}
+        </div>:<p className="shelf-empty">尚未设置本周刺激配额。</p>}
+        {p?.rules.length?<p className="shelf-note"><b>动态调度约束：</b>{p.rules.join("；")}</p>:null}
+      </div>
+
+      {profile.daily.length>0&&<div className="profile-section">
+        <h4>近期每日定课记录 · {profile.daily.length}</h4>
+        <div className="record-list">
+          {[...profile.daily].reverse().slice(0,10).map(d=><div key={d.date} className="record-item">
+            <div>
+              <span className={lampCls(d.readiness)}>{d.readiness}</span>
+              <b>{d.date}</b>
+              {d.slotUsed&&<span className="tag" style={{marginLeft:6}}>{d.slotUsed}</span>}
+              <span className={"status-pill st-"+d.status}>{dailyStatus(d.status)}</span>
+              <p><b>{d.session}</b></p>
+              <ExerciseChips text={d.session} catalog={exercises}/>
+              <p className="shelf-note">{d.context}</p>
+              {d.feedback&&<p className="shelf-note">反馈：{d.feedback}</p>}
+            </div>
+            <button className="secondary-btn" onClick={()=>runAction({action:"delete_item",delete:{section:"daily",id:d.date}},"删除失败")}>删除</button>
+          </div>)}
+        </div>
+      </div>}
+
+      <div className="profile-section">
+        <h4>ACSM 基础与健康筛查</h4>
+        <dl className="profile-grid">
+          <div><dt>身高 / 体重</dt><dd>{a?.heightCm?a.heightCm+" cm":"—"} / {a?.weightKg?a.weightKg+" kg":"—"}{a?.weightUpdated&&<small> ({a.weightUpdated})</small>}</dd></div>
+          <div><dt>最大心率</dt><dd>{a?.maxHr?a.maxHr+" bpm":"—"}{a?.maxHrSource&&<small> · {a.maxHrSource}</small>}</dd></div>
+          <div><dt>每周常规容量</dt><dd>{a?.weeklyDays?a.weeklyDays+" 天/周":"—"} · {a?.sessionMinutes?a.sessionMinutes+" 分钟/次":"—"}</dd></div>
+          <div><dt>训练水平</dt><dd>{a?.experience||"—"}</dd></div>
+          <div><dt>心率与强度规则</dt><dd>{a?.hrRule||"—"}</dd></div>
+          <div><dt>可用器械与场地</dt><dd>{a?.equipment.length?a.equipment.join("、"):"—"}</dd></div>
+        </dl>
+        {a?.preferences.length?<p className="shelf-note"><b>偏好：</b>{a.preferences.join("；")}</p>:null}
+        {a?.healthNotes.length?<p className="shelf-note"><b>健康筛查备注：</b>{a.healthNotes.join("；")}</p>:null}
+      </div>
+
+      <div className="profile-section">
+        <div className="memory-title">
+          <h4>伤病与疼痛交通灯跟踪 · {profile.injuries.length}</h4>
+          <button onClick={()=>suggest("请更新我的伤病/疼痛跟踪状态：")}>向教练反馈伤痛 <ArrowUpRight/></button>
+        </div>
+        {profile.injuries.length?<div className="record-list">
+          {profile.injuries.map(inj=><div key={inj.id} className="record-item">
+            <div>
+              <span className={lampCls(inj.level)}>{inj.level}</span>
+              <b>{inj.site}</b>{inj.painScore!=null&&<span> · {inj.painScore}/10</span>}
+              <small> · {statusText(inj.status)} · 始于 {inj.since}</small>
+              {inj.restrictions&&<p>限制：{inj.restrictions}</p>}
+              {inj.notes&&<p className="shelf-note">{inj.notes}</p>}
+            </div>
+            <button className="secondary-btn" onClick={()=>runAction({action:"delete_item",delete:{section:"injuries",id:inj.id}},"删除失败")}>删除</button>
+          </div>)}
+        </div>:<p className="shelf-note">当前无登记伤病或疼痛记录。</p>}
+      </div>
+
+      <div className="profile-section">
+        <div className="memory-title">
+          <h4>NSCA 测试与能力基线 · {profile.benchmarks.length}</h4>
+          <button onClick={()=>suggest("请帮我登记一条新的体能测试基准成绩：")}>登记测试成绩 <ArrowUpRight/></button>
+        </div>
+        {profile.benchmarks.length?<div className="record-list">
+          {[...profile.benchmarks].reverse().map(b=><div key={b.id} className="record-item">
+            <div>
+              <span className="tag">{b.category}</span>
+              <b>{b.metric}：{b.value}</b><small> · {b.date}</small>
+              {(b.protocol||b.notes)&&<p className="shelf-note">{[b.protocol,b.notes].filter(Boolean).join(" · ")}</p>}
+            </div>
+            <button className="secondary-btn" onClick={()=>runAction({action:"delete_item",delete:{section:"benchmarks",id:b.id}},"删除失败")}>删除</button>
+          </div>)}
+        </div>:<p className="shelf-note">尚未登记测试成绩（如 5K 计时、30 分钟阈值、深蹲估算 1RM、立定跳远、Z2 同心率配速）。</p>}
+      </div>
+
+      {profile.logs.length>0&&<div className="profile-section">
+        <h4>教练跟踪日志 · {profile.logs.length}</h4>
+        <div className="record-list">
+          {[...profile.logs].reverse().map(l=><div key={l.id} className="record-item">
+            <div>
+              <span className="tag">{l.kind}</span>
+              <small>{l.date}</small>
+              <p>{l.summary}</p>
+            </div>
+            <button className="secondary-btn" onClick={()=>runAction({action:"delete_item",delete:{section:"logs",id:l.id}},"删除失败")}>删除</button>
+          </div>)}
+        </div>
+      </div>}
+
+      <div className="profile-section">
+        <div className="memory-title">
+          <h4>动作示范直达（YouTube）</h4>
+          <form className="demo-search" onSubmit={e=>{
+            e.preventDefault();
+            const q=demoQuery.trim();if(!q)return;
+            const hit=matchExercises(q,exercises)[0];
+            const url=hit?hit.youtube:"https://www.youtube.com/results?search_query="+encodeURIComponent(q+" exercise proper form tutorial").replace(/%20/g,"+");
+            window.open(url,"_blank","noopener,noreferrer");
+          }}>
+            <input value={demoQuery} onChange={e=>setDemoQuery(e.target.value)} placeholder="查任意动作，如 壶铃摆荡 / 农夫走"/>
+            <button type="submit">去 YouTube 看示范</button>
+          </form>
+        </div>
+        <div className="yt-chips">
+          {exercises.slice(0,14).map(e=><a key={e.name} className="yt-chip" href={e.youtube} target="_blank" rel="noopener noreferrer" title={e.english}>▶ {e.name}</a>)}
+        </div>
+      </div>
+    </>}
+  </div>
+}
 function CodeShelf({modules,selected,suggest}:{modules:Modules;selected:string;suggest:(text:string)=>void}){
   const [query,search]=useState("");
   const entries=Object.entries(modules).sort((a,b)=>b[1].updated.localeCompare(a[1].updated));
@@ -562,7 +853,7 @@ function CodeShelf({modules,selected,suggest}:{modules:Modules;selected:string;s
 function Library({panel,setPanel,children}:{panel:string;setPanel:(v:string)=>void;children:React.ReactNode}){
   return <section className="library-frame">
     <div className="library-tabs">
-      {Object.entries({code:"代码库",tools:"监控",lab:"研究",memory:"记忆"}).map(([key,text])=>
+      {Object.entries({profile:"档案",code:"代码库",tools:"监控",lab:"研究",memory:"记忆"}).map(([key,text])=>
         <button key={key} aria-pressed={panel===key} onClick={()=>setPanel(key)}>{text}</button>)}
     </div>
     <div key={panel} className="library-body">{children}</div>
@@ -576,6 +867,8 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
   const [memory,setMemory]=useState<{memories:string[];digest:string;covered:number}>({memories:[],digest:"",covered:0}),
     [serverDay,setServerDay]=useState(""),
     [modules,setModules]=useState<Modules>({}),
+    [profile,setProfile]=useState<AthleteProfile|null>(null),
+    [exercises,setExercises]=useState<ExerciseDemo[]>([]),
     [selectedModule,selectModule]=useState(""),
     weather=useWeather(visible&&!panel&&d.assistant),
     [partial,setPartial]=useState(""),
@@ -604,6 +897,12 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
     }catch{fail("浏览器未允许复制，请选中文字后复制。")}
   };
   const follow = useRef(true);
+  useEffect(()=>{
+    const abort=new AbortController();
+    fetch("/api/exercises",{headers:{"X-OneHealth":"1"},signal:abort.signal})
+      .then(r=>r.ok?r.json():null).then(v=>v&&setExercises(v)).catch(()=>{});
+    return ()=>abort.abort();
+  },[]);
   useEffect(() => {
     if (!visible || busy) return;
     const abort = new AbortController();
@@ -625,6 +924,8 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
         if(monitors.ok)setTools(await monitors.json());
         const research=await fetch("/api/research",{headers:{"X-OneHealth":"1"},signal:abort.signal});
         if(research.ok)setLab(await research.json());
+        const prof=await fetch("/api/profile",{headers:{"X-OneHealth":"1"},signal:abort.signal});
+        if(prof.ok)setProfile(await prof.json());
         loaded(true);
         setOffline(false);
         setPending(data.pending);
@@ -710,6 +1011,10 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
       if(!res.ok)throw Error("发送失败，请检查网络和服务状态。");
       const data=await readAnswer(res,(text,label)=>{setPartial(text);setStage(label)});
       setServerDay(data.today);setModules(data.modules??{});save(data.history);selectLeaf(null);
+      const latest=data.history?.at(-1);
+      if(latest?.calculations?.some((c:{tool?:string})=>c.tool==="coach_profile")){
+        fetch("/api/profile",{headers:{"X-OneHealth":"1"}}).then(r=>r.ok?r.json():null).then(p=>p&&setProfile(p)).catch(()=>{});
+      }
     }catch(e){
       if(!turn.controller.signal.aborted)fail(e instanceof Error?e.message:"连接失败，请重试。");
       if(index!=null)setEditing({index,text:question});
@@ -763,9 +1068,16 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
   };
   const usage=history.reduce((total,h)=>{const u=h.context?.usage;return {hit:total.hit+(u?.cached??0),all:total.all+(u?.measured??0)}},{hit:0,all:0});
   const greeting=ready&&!history.length&&!busy&&!pending;
+  const updateProfile=async(payload:Record<string,unknown>)=>{
+    const res=await fetch("/api/profile",{method:"POST",headers:{"X-OneHealth":"1","Content-Type":"application/json"},body:JSON.stringify(payload)});
+    if(!res.ok)throw Error("档案保存失败，请检查字段值");
+    const out=await res.json();
+    if(out.profile)setProfile(out.profile);
+  };
   if(panel)return <Library panel={panel} setPanel={setPanel}>
       {error&&<p role="alert">{error}</p>}
       {!ready&&<p role="status">{offline?"读取失败，正在重试…":"正在读取助理资料…"}</p>}
+      {ready&&panel==="profile"&&<ProfileShelf profile={profile} today={serverDay} exercises={exercises} onUpdate={updateProfile} suggest={suggest}/>}
       {ready&&panel==="code"&&<CodeShelf modules={modules} selected={selectedModule} suggest={suggest}/>}
       {ready&&<>
       {panel==="lab"&&<div className="agent-info lab">
@@ -866,6 +1178,13 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
           <div className="author" title={new Date(h.at).toLocaleString("zh-CN",{dateStyle:"short",timeStyle:"short"})}><Orbit/></div><div className="answer-body">{!h.question&&<strong>研究动态</strong>}
           {h.calculations.some(c=>c.draft)?h.calculations.map(c=>c.draft&&<TodayCard today={serverDay} key={c.id} item={c as TrainingDraft} save={save} blocked={busy||pending||offline}/>):live&&!partial?<div className="thinking" role="status">{stage}</div>:<Markdown text={h.answer} streaming={live}/>}
           {h.calculations.map((call,n)=>{
+            if(call.tool==="coach_profile"){
+              const rec=call.result as {saved?:string;summary?:string}|null;
+              if(rec?.saved!=="profile")return null;
+              return <button key={n} className="module-receipt" onClick={()=>setPanel("profile")}>
+                <Database/> {rec.summary||"已更新个人健康与训练档案"} <ChevronRight/>
+              </button>
+            }
             const name=call.module,receipt=call.result as {saved?:string;version?:number}|null;
             if(!name||receipt?.saved!=="lib/"+name||!receipt.version||!(modules[name]?.version>=receipt.version))return null;
             return <button key={n} className="module-receipt" onClick={()=>{selectModule(name);setPanel("code")}}>
@@ -875,7 +1194,7 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
           {h.context?.stopped&&<small>已停止生成</small>}
           {editable&&<div className="turn-actions answer-actions">
           {h.calculations.length>0&&<details><summary>工具调用 · {h.calculations.length} 次</summary>
-            {h.calculations.map((c,n)=>c.tool==="weather"?<div key={n}>天气查询 · {h.context?.place||"暂无结果"}</div>:<div key={n}><small>code_eval · {n+1}</small>{c.imports?.length?<p>加载模块 {c.imports.join("、")}</p>:null}{c.origins?.length?<p>已访问 {Array.from(new Set(c.origins)).join("、")}</p>:null}<CodeBlock text={c.code}/><small>{c.draft?"本地草案状态":"返回给 DeepSeek 的结果"}</small><CodeBlock lang="json" text={JSON.stringify(c.result,null,2)??"null"}/></div>)}
+            {h.calculations.map((c,n)=>c.tool==="weather"?<div key={n}>天气查询 · {h.context?.place||"暂无结果"}</div>:c.tool==="coach_profile"?<div key={n}><small>coach_profile · {n+1}</small><CodeBlock lang="json" text={JSON.stringify(c.result,null,2)??"null"}/></div>:c.tool==="youtube_search"?<div key={n}><small>youtube_search · {n+1}</small><CodeBlock lang="json" text={JSON.stringify(c.result,null,2)??"null"}/></div>:<div key={n}><small>code_eval · {n+1}</small>{c.imports?.length?<p>加载模块 {c.imports.join("、")}</p>:null}{c.origins?.length?<p>已访问 {Array.from(new Set(c.origins)).join("、")}</p>:null}<CodeBlock text={c.code}/><small>{c.draft?"本地草案状态":"返回给 DeepSeek 的结果"}</small><CodeBlock lang="json" text={JSON.stringify(c.result,null,2)??"null"}/></div>)}
           </details>}
             <div className="answer-controls" data-live={live} inert={busy||pending}>
             {h.answer&&!h.calculations.some(c=>c.draft)&&<button aria-label="复制回答" title="复制回答" onClick={()=>copyText(h.at,h.answer)}>
@@ -920,6 +1239,7 @@ function Assistant({visible,d,draft,edit,panel,setPanel}: {
 }
 const paths = ["/", "/metrics", "/workouts", "/assistant", "/data", "/assistant/code"];
 const panels: Record<string,string> = {
+  profile: "/assistant/profile",
   code: "/assistant/code",
   tools: "/assistant/monitors",
   memory: "/assistant/memory",

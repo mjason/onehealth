@@ -200,7 +200,13 @@ impl Thread {
             };
         batch.commit(self, summary);
     }
-    fn context(&self, question: &str, end: usize, meta: &Value) -> Chat {
+    fn context(
+        &self,
+        question: &str,
+        end: usize,
+        meta: &Value,
+        profile: &profile::Profile,
+    ) -> Chat {
         let mut messages = vec![];
         // The very same cursor controls compaction and replay. Never retrieve
         // compressed answers by keyword into the current user message.
@@ -230,7 +236,12 @@ impl Thread {
                 },
             });
         }
-        messages.push(user_turn(meta, question));
+        let mut current = meta.clone();
+        if let Some(obj) = current.as_object_mut() {
+            obj.insert("个人档案".into(), profile::brief(profile));
+            obj.insert("代码模块".into(), library::catalog(&self.modules));
+        }
+        messages.push(user_turn(&current, question));
         if !self.memories.is_empty() || !self.digest.is_empty() {
             // Keep the reference block stable and away from the newest question.
             messages[0].content = format!(
@@ -446,6 +457,7 @@ async fn respond(
         let sent=clock::local(Utc::now(),request.utc_offset_minutes);
         let clock=clock::stamp(sent);
         let mut context=Some(json!({"clock":clock}));
+        let mut updated_profile: Option<profile::Profile> = None;
         let (answer, calculations, local) = if let Some(reply) = thread.command(&request.question) {
             if parent!=request.revision{return Err(Code::BAD_REQUEST)}
             (reply, vec![], true)
@@ -453,11 +465,13 @@ async fn respond(
             let forecast=weather::lookup(&s,request.weather.as_deref()).await;
             let meta=json!({"当地时间":clock,"训练日":chrono::Local::now().date_naive(),"天气可用":forecast.is_some(),"天气来源":forecast.as_ref().and_then(|f|f.get("source")),"监控":monitor::names(&s.svc.root)});
             let mut modules=thread.modules.clone();
+            let initial_profile=profile::load(&s.svc.root);
+            let mut athlete_profile=initial_profile.clone();
             let mut usage=eval::Usage::default();
             let generate=async {
                 thread.compress(&s,parent,&clock,forecast.as_ref()).await;
-                let chat=thread.context(&request.question,parent,&meta);
-                eval::complete(&s,chat,sent,feed.as_ref(),forecast.as_ref(),&request.question,&mut usage,&mut modules).await
+                let chat=thread.context(&request.question,parent,&meta,&athlete_profile);
+                eval::complete(&s,chat,sent,feed.as_ref(),forecast.as_ref(),&request.question,&mut usage,&mut modules,&mut athlete_profile).await
             };
             let (text,calls,stopped)=if let Some(tx)=&feed{
                 tokio::select! {
@@ -467,7 +481,12 @@ async fn respond(
                     result=generate=>{let (text,calls)=result?;(text,calls,false)}
                 }
             }else{let (text,calls)=generate.await?;(text,calls,false)};
-            if !stopped {thread.modules=modules;}
+            if !stopped {
+                thread.modules=modules;
+                if athlete_profile != initial_profile {
+                    updated_profile = Some(athlete_profile);
+                }
+            }
             let used=calls.iter().find(|c|c["tool"]=="weather" && c["result"]["current"].is_object()).map(|c|&c["result"]);
             context=Some(json!({"clock":clock,"parent":parent,"stopped":stopped,"request":meta,"usage":usage,
                 "temperature":used.map(|f|&f["current"]["temperature_2m"]),"place":used.map(|f|&f["place"])}));
@@ -489,7 +508,11 @@ async fn respond(
             context,
             local,
         });
+        let root = s.svc.root.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(p) = updated_profile {
+                profile::save(&root, &p).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
+            }
             engine::save(&path, &thread).map_err(|_| Code::INSUFFICIENT_STORAGE)?;
             Ok(thread.view(false))
         })
@@ -533,7 +556,12 @@ mod tests {
         assert!(batch.notes.contains("2026-12-17 23:59 +08:00"));
         assert!(!batch.notes.contains("下雪"));
         batch.commit(&mut t, None);
-        let chat = t.context("今天怎么跑步？", 1, &json!({"当地时间":stamp}));
+        let chat = t.context(
+            "今天怎么跑步？",
+            1,
+            &json!({"当地时间":stamp}),
+            &profile::Profile::default(),
+        );
         let input = payload(chat).unwrap()["input"].clone();
         assert_eq!(input.as_array().unwrap().len(), 1);
         let text = input[0]["content"].as_str().unwrap();
@@ -564,6 +592,7 @@ mod tests {
             "今天如果要跑步应该怎么跑",
             1,
             &json!({"当地时间":NOW,"天气来源":"当前位置"}),
+            &profile::Profile::default(),
         );
         let input = payload(chat).unwrap()["input"].to_string();
         for stale in ["合肥", "雪", "定位不准", "跑步机", "-1°C"] {
@@ -597,7 +626,12 @@ mod tests {
         t.history
             .push(exchange(NOW, "怎么跑步", "广州有小雨", Some("广州附近")));
         assert!(t.compression(3, NOW, Some(&f)).is_none());
-        let chat = t.context("怎么跑步", 3, &json!({"当地时间":NOW}));
+        let chat = t.context(
+            "怎么跑步",
+            3,
+            &json!({"当地时间":NOW}),
+            &profile::Profile::default(),
+        );
         assert_eq!(chat.messages.len(), 3);
         assert_eq!(chat.messages[1].content, "广州有小雨");
     }
@@ -660,11 +694,18 @@ mod tests {
         let meta = json!({"当地时间":now});
         let batch = h.compression(12, &now, None).unwrap();
         batch.commit(&mut h, Some("目标是马拉松".into()));
-        let chat = h.context("马拉松目标是什么", 12, &meta);
+        let chat = h.context(
+            "马拉松目标是什么",
+            12,
+            &meta,
+            &profile::Profile::default(),
+        );
         assert_eq!(chat.messages.len(), 9);
         assert_eq!(chat.messages[1].content, "8");
         assert!(chat.messages[0].content.contains("每周跑三次"));
         assert!(chat.messages[0].content.contains("当地时间"));
+        assert!(chat.messages.last().unwrap().content.contains("个人档案"));
+        assert!(chat.messages.last().unwrap().content.contains("代码模块"));
         assert!(payload(chat).is_some());
         h.history[11].context = Some(json!({"parent":2}));
         assert_eq!(
@@ -676,7 +717,12 @@ mod tests {
         assert_eq!(h.branch(11).len(), 11);
         assert!(h.command("忘记每周跑三次").is_some());
         assert!(h.memories.is_empty());
-        assert_eq!(h.context("马拉松目标是什么", 12, &meta).messages.len(), 1);
+        assert_eq!(
+            h.context("马拉松目标是什么", 12, &meta, &profile::Profile::default())
+                .messages
+                .len(),
+            1
+        );
         assert_eq!(h.history.len(), 12);
         std::fs::write(&file, b"invalid").unwrap();
         assert!(load(&file).await.is_err());
